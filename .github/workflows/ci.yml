@@ -4,6 +4,12 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: "Reviewed main SHA for release. Leave empty to run CI only."
+        type: string
+        required: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,7 +22,19 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      - name: Validate explicit release request
+        if: github.event_name == 'workflow_dispatch' && inputs.release_sha != ''
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_ENABLED: ${{ vars.NT548_GHCR_RELEASE_ENABLED }}
+        run: |
+          test "$GITHUB_REPOSITORY" = "TheAnh005/NT548-app-repo"
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_SHA" = "$RELEASE_SHA"
+          test "$RELEASE_ENABLED" = "true"
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -31,11 +49,8 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
-    environment:
-      name: ${{ github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NT548_GHCR_RELEASE_ENABLED == 'true' && 'nt548-release' || 'nt548-ci' }}
     permissions:
       contents: read
-      packages: write
     strategy:
       matrix:
         include:
@@ -45,11 +60,13 @@ jobs:
             context: demo
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Compute image name and tag
         run: |
           OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          TAG="${GITHUB_SHA::7}"
+          TAG="$GITHUB_SHA"
           echo "IMAGE=ghcr.io/$OWNER/${{ matrix.image }}" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
 
@@ -89,8 +106,67 @@ jobs:
           ignore-unfixed: true
           severity: HIGH,CRITICAL
 
+      - name: Export the tested image for the release job
+        if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_sha == github.sha && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
+        run: |
+          docker save "$IMAGE:$TAG" -o image.tar
+          sha256sum image.tar > image.tar.sha256
+
+      - name: Upload tested image
+        if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_sha == github.sha && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.image }}-${{ github.sha }}
+          path: |
+            image.tar
+            image.tar.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  ci-required:
+    name: ci-required
+    if: always()
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require tests and all image builds
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          test "$TEST_RESULT" = "success"
+          test "$BUILD_RESULT" = "success"
+
+  publish:
+    needs: ci-required
+    if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_sha == github.sha && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: nt548-release
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        image: [placement-optimiser, nt548-workload]
+    env:
+      IMAGE: ghcr.io/theanh005/${{ matrix.image }}
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ matrix.image }}-${{ github.sha }}
+      - name: Verify and load the tested image
+        run: |
+          sha256sum --check image.tar.sha256
+          docker load -i image.tar
+          revision=$(docker inspect --format='{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:$TAG")
+          source=$(docker inspect --format='{{index .Config.Labels "org.opencontainers.image.source"}}' "$IMAGE:$TAG")
+          test "$revision" = "$GITHUB_SHA"
+          test "$source" = "https://github.com/$GITHUB_REPOSITORY"
+
       - name: Log in to GHCR
-        if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -98,9 +174,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish image and report digest
-        if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
         run: |
           docker push "$IMAGE:$TAG"
-          reference=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$TAG")
-          case "$reference" in *@sha256:*) ;; *) exit 1 ;; esac
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -er '.digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          reference="$IMAGE@$digest"
           printf 'Immutable image: %s\n' "$reference" >> "$GITHUB_STEP_SUMMARY"

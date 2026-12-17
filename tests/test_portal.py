@@ -71,7 +71,7 @@ def test_onboard_opens_a_pr_with_catalog_apps_envs_and_nodes():
         assert git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main" and not (repo / CATALOG_REL).exists()   # main untouched
         files = git(remote, "ls-tree", "-r", "--name-only", branch).split()
         assert "catalog/services/shop-cart.json" in files and "apps/shop-cart/values.yaml" in files
-        assert str(NODES_FILE) in files and any(f.startswith("envs/shop-cart-") for f in files)
+        assert NODES_FILE.as_posix() in files and any(f.startswith("envs/shop-cart-") for f in files)
         entry = json.loads(git(remote, "show", f"{branch}:catalog/services/shop-cart.json"))
         assert entry["mem_mi"] == 96 and entry["owner"] == "team-shop"
         env = git(remote, "show", f"{branch}:{[f for f in files if f.startswith('envs/shop-cart-')][0]}")
@@ -236,7 +236,7 @@ def test_onboarding_never_resizes_existing_services_or_removes_nodes():
         for scenario in ("night", "normal", "peak"):
             opened = {}
             branch, _ = onboard(SPEC, scenario, repo, lambda b, br, t, body: opened.update(body=body) or "u", solver="exhaustive")
-            after = json.loads(git(remote, "show", f"{branch}:{NODES_FILE}"))["node_counts"]
+            after = json.loads(git(remote, "show", f"{branch}:{NODES_FILE.as_posix()}"))["node_counts"]
             assert all(after[j] >= nodes[j] for j in nodes), (scenario, nodes, after)           # no node removed
             assert _other_services_changed(repo, branch) == [], scenario                        # nothing else touched
             files = git(remote, "ls-tree", "-r", "--name-only", branch).split()
@@ -251,7 +251,7 @@ def test_a_heavy_service_adds_nodes_but_still_leaves_others_alone():
         (detail, nodes) = _deploy_asia_launch(repo)
         heavy = {**SPEC, "mem_mi": 400, "min_replicas": 4}
         branch, _ = onboard(heavy, "normal", repo, lambda *a: "u", solver="exhaustive")
-        after = json.loads(git(remote, "show", f"{branch}:{NODES_FILE}"))["node_counts"]
+        after = json.loads(git(remote, "show", f"{branch}:{NODES_FILE.as_posix()}"))["node_counts"]
         assert sum(after.values()) > sum(nodes.values()) and all(after[j] >= nodes[j] for j in nodes)
         assert _other_services_changed(repo, branch) == []
 

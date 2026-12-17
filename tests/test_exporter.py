@@ -3,12 +3,11 @@ import os
 import subprocess
 import sys
 import tempfile
-import types
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import metrics
-from exporter import (ExportError, MARKER, NODES_FILE, default_run, plan, plan_envs, plan_nodes, propose,
+from exporter import (ExportError, MARKER, NODES_FILE, plan, plan_envs, plan_nodes, propose,
                       read_current, summary_markdown, write_all)
 from export_placement import main as export_main
 from model import build_instance, solve_exhaustive, solve_greedy
@@ -36,7 +35,7 @@ def test_node_file_is_what_terraform_reads():
     counts, text = plan_nodes(r)
     assert counts == r["nodes"] and counts["ap-southeast"] == 2
     assert json.loads(text) == {"node_counts": counts}
-    assert str(NODES_FILE) in plan(result("asia-launch"))
+    assert NODES_FILE.as_posix() in plan(result("asia-launch"))
 
 
 def test_write_all_is_idempotent_and_removes_stale_generated_folders():
@@ -119,22 +118,19 @@ def test_propose_creates_branch_pushes_and_opens_pr_then_returns_to_main():
         repo, remote = _repo_with_remote(tmp)
         calls = []
 
-        def run(args, cwd=None):
-            if args[0] == "gh":
-                calls.append((args, cwd))
-                return types.SimpleNamespace(stdout="https://github.com/u/config-repo/pull/7\n")
-            return default_run(args, cwd)
+        def open_pr(base, branch, title, body):
+            calls.append((base, branch, body))
+            return "https://example.invalid/fixture/pull/7"
 
-        branch, url = propose(result("asia-launch"), repo, run=run)
+        branch, url = propose(result("asia-launch"), repo, open_pr=open_pr)
         assert branch.startswith("placement/asia-launch-") and url.endswith("/pull/7")
         assert _git(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"                  # back on main
         assert not (repo / NODES_FILE).exists()                                           # main untouched
         assert branch in _git(remote, "branch", "--list")                                 # pushed
-        shown = _git(repo, "show", f"{branch}:{NODES_FILE}")
+        shown = _git(repo, "show", f"{branch}:{NODES_FILE.as_posix()}")
         assert json.loads(shown)["node_counts"]["ap-southeast"] == 2
-        args, cwd = calls[0]
-        assert "--base" in args and "main" in args and "join-new-nodes.sh" in args[args.index("--body") + 1]
-        assert str(cwd) == str(repo)
+        assert calls[0][:2] == ("main", branch)
+        assert "join-new-nodes.sh" in calls[0][2]
 
 
 def test_propose_refuses_dirty_repo_and_skips_when_nothing_changes():
@@ -142,14 +138,14 @@ def test_propose_refuses_dirty_repo_and_skips_when_nothing_changes():
         repo, _ = _repo_with_remote(tmp)
         (repo / "dirty.txt").write_text("x")
         try:
-            propose(result("normal"), repo, run=lambda a, cwd=None: default_run(a, cwd))
+            propose(result("normal"), repo, open_pr=lambda *args: None)
             assert False
         except ExportError:
             pass
         (repo / "dirty.txt").unlink()
         write_all(result("normal"), repo)
         _git(repo, "add", "-A"); _git(repo, "commit", "-m", "apply normal"); _git(repo, "push")
-        assert propose(result("normal"), repo, run=lambda a, cwd=None: default_run(a, cwd)) == (None, None)
+        assert propose(result("normal"), repo, open_pr=lambda *args: None) == (None, None)
         assert _git(repo, "branch", "--list").count("placement/") == 0                    # no empty branch left
 
 
@@ -158,7 +154,8 @@ def test_cli_dry_run_writes_nothing_and_commit_mode_commits_once():
         repo, _ = _repo_with_remote(tmp)
         assert export_main(["--config-repo", str(repo), "--scenario", "asia-launch", "--solver", "exhaustive", "--dry-run"]) == 0
         assert not (repo / "envs").exists()
-        args = ["--config-repo", str(repo), "--scenario", "asia-launch", "--solver", "exhaustive", "--commit"]
+        args = ["--config-repo", str(repo), "--scenario", "asia-launch", "--solver", "exhaustive",
+                "--offline-fixture", "--commit"]
         assert export_main(args) == 0 and export_main(args) == 0
         assert _git(repo, "rev-list", "--count", "HEAD") == "2"                           # init + one commit
         assert export_main(["--config-repo", str(repo), "--budget", "0.05", "--solver", "exhaustive"]) == 2

@@ -20,7 +20,7 @@ OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.@-]{0,59}$")
 RESERVED = {"default", "argocd", "monitoring", "placement-optimiser", "kube-system", "kube-public", "kube-node-lease"}
 # Keep in sync with the guardrail-image-registry policy (platform/guardrails/policies.yaml).
 ALLOWED_IMAGE_PREFIXES = tuple(p for p in os.environ.get(
-    "ALLOWED_IMAGE_PREFIXES", "ghcr.io/quantran2510/,docker.io/nginxinc/").split(",") if p)
+    "ALLOWED_IMAGE_PREFIXES", "ghcr.io/theanh005/,docker.io/nginxinc/").split(",") if p)
 LIMITS = {"slo_ms": (10, 1000), "capacity": (1, 5000), "mem_mi": (16, 1024),
           "rps_per_active_user": (0.001, 10), "min_replicas": (1, 6), "port": (1, 65535)}
 MODEL_KEYS = ("slo_ms", "capacity", "mem_mi", "rps_per_active_user", "min_replicas")

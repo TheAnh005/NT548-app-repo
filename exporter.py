@@ -76,7 +76,7 @@ def plan_nodes(result):
 def plan(result):
     """Everything that would be written, keyed by path relative to the config-repo."""
     files = {f"envs/{k}/values.yaml": v for k, v in plan_envs(result).items()}
-    files[str(NODES_FILE)] = plan_nodes(result)[1]
+    files[NODES_FILE.as_posix()] = plan_nodes(result)[1]
     return files
 
 
@@ -220,22 +220,26 @@ def git_commit(config_repo, message, run=default_run, paths=()):
     return True
 
 
-def gh_cli_open_pr(repo):
-    """Default way to open the PR: the GitHub CLI, run inside the checkout."""
-    def open_pr(base, branch, title, body, run=default_run):
-        pr = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body], cwd=repo)
-        return pr.stdout.strip().splitlines()[-1] if pr.stdout.strip() else ""
-    return open_pr
+def require_local_fixture(repo, run=default_run):
+    """Allow legacy simulated writes only in a checkout with local fixture remotes."""
+    git = lambda *args: run(["git", "-C", str(repo), *args])
+    for name in git("remote").stdout.splitlines():
+        for url in git("remote", "get-url", "--push", "--all", name).stdout.splitlines():
+            path = Path(repo) / url
+            if not path.is_dir() or git("--git-dir", str(path.resolve()), "rev-parse",
+                                        "--is-bare-repository").stdout.strip() != "true":
+                raise ExportError("simulated writes require a local bare Git fixture")
 
 
-def propose(result, config_repo, base=None, run=default_run, *, open_pr=None, branch_prefix=None, title=None,
+def propose(result, config_repo, base=None, run=default_run, *, open_pr, branch_prefix=None, title=None,
             body_prefix="", write_extra=None, extra_paths=(), additive=False):
     """Branch -> write files -> commit -> push -> open a pull request. Returns (branch, pr_url).
 
-    open_pr(base, branch, title, body) -> url   (default: `gh pr create`)
+    open_pr(base, branch, title, body) -> url   (offline test double)
     write_extra(repo_path)                      writes additional files on the branch (the portal's catalog entry)
     """
     repo = str(config_repo)
+    require_local_fixture(config_repo, run=run)
     git = lambda *a: run(["git", "-C", repo, *a])
     if git("status", "--porcelain").stdout.strip():
         raise ExportError("config-repo has uncommitted changes; commit or stash them first")
@@ -257,10 +261,7 @@ def propose(result, config_repo, base=None, run=default_run, *, open_pr=None, br
             return None, None
         git("push", "-u", "origin", branch)
         body = body_prefix + summary_markdown(result, before_pods, before_nodes, keep_existing=additive)
-        if open_pr is None:
-            url = gh_cli_open_pr(repo)(base, branch, title, body, run=run)
-        else:
-            url = open_pr(base, branch, title, body)
+        url = open_pr(base, branch, title, body)
         return branch, url
     finally:
         git("checkout", base)

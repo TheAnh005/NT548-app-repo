@@ -1,3 +1,4 @@
 flask>=3.0,<4
 gunicorn==26.2.0
 pulp==2.9.0
+pydantic==2.14.4

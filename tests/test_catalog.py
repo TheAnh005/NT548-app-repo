@@ -38,7 +38,7 @@ def test_image_rules_mirror_the_guardrails():
     assert any("latest" in e for e in errs(image={"repository": GOOD["image"]["repository"], "tag": "latest"}))
     assert any("tag" in e for e in errs(image={"repository": GOOD["image"]["repository"], "tag": ""}))
     assert any("must start with" in e for e in errs(image={"repository": "docker.io/library/busybox", "tag": "1.36"}))
-    assert errs(image={"repository": "ghcr.io/quantran2510/shop", "tag": "abc1234"}) == []
+    assert errs(image={"repository": "ghcr.io/theanh005/shop", "tag": "abc1234"}) == []
 
 
 def test_numbers_are_range_checked():
