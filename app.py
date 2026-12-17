@@ -1,5 +1,8 @@
 import os
 import time
+from hmac import compare_digest
+from pathlib import Path
+from threading import Lock
 
 from flask import Flask, Response, jsonify, render_template, request
 
@@ -8,8 +11,11 @@ from data import DEFAULT_BUDGET, LATENCY, REGIONS, SERVICES, SITES, list_scenari
 from catalog import CATALOG_REL, load_catalog
 from exporter import ExportError, plan
 from model import build_instance, solve
-from portal import (CatalogCache, PortalError, github_open_pr, onboard, preview_in_repo, scrub, with_clone)
+from portal import CatalogCache, PortalError, preview_in_repo, scrub, with_clone
 from sensitivity import DEFAULT_SWEEPS, sweep
+from optimization.contracts import OptimizationInputSnapshot
+from optimization.gitops import prepare_intent
+from optimization.solvers import solve as solve_snapshot
 
 
 def _params():
@@ -48,6 +54,48 @@ def _solve_recorded():
 
 def create_app():
     app = Flask(__name__)
+    from integration.portal import register
+    register(app)
+    preview_lock = Lock()
+
+    @app.before_request
+    def isolate_legacy_scenarios():
+        if os.environ.get("PLACEMENT_MODE", "offline") != "offline" and request.endpoint in {
+            "index", "portal_page", "portal_preview", "api_scenarios", "api_solve", "api_plan", "api_sensitivity",
+        }:
+            return jsonify({"status": "DATA_BLOCKED", "reason": "use the snapshot planning endpoint"}), 409
+
+    @app.post("/api/v1/placement/preview")
+    def snapshot_preview():
+        path = os.environ.get("PLACEMENT_SNAPSHOT_FILE")
+        token = os.environ.get("PLACEMENT_PREVIEW_TOKEN")
+        if not path or not token:
+            return jsonify({"status": "DATA_BLOCKED", "reason": "trusted snapshot preview is not configured"}), 503
+        authorization = request.headers.get("Authorization", "").encode("utf-8")
+        if not compare_digest(authorization, f"Bearer {token}".encode("utf-8")):
+            return jsonify({"status": "UNAUTHORIZED"}), 401
+        solver = request.args.get("solver", "ilp")
+        if solver not in ("ilp", "greedy", "exhaustive"):
+            return jsonify({"status": "INVALID_SOLVER"}), 400
+        if not preview_lock.acquire(blocking=False):
+            return jsonify({"status": "BUSY"}), 429
+        try:
+            with Path(path).open("rb") as stream:
+                payload = stream.read(2_000_001)
+            if len(payload) > 2_000_000:
+                raise ValueError("snapshot exceeds the input limit")
+            snapshot = OptimizationInputSnapshot.model_validate_json(payload)
+            if snapshot.mode != "deployment":
+                raise ValueError("deployment evidence is required")
+            outcome = solve_snapshot(snapshot, solver)
+            if outcome.plan is None:
+                return jsonify({"status": outcome.status, "reasons": outcome.reasons}), 422
+            intent = prepare_intent(snapshot, outcome.plan)
+            return jsonify({"status": outcome.status, "intent": intent.model_dump(mode="json")})
+        except (OSError, ValueError):
+            return jsonify({"status": "DATA_BLOCKED", "reason": "snapshot or intent is invalid or unavailable"}), 422
+        finally:
+            preview_lock.release()
 
     @app.errorhandler(FileNotFoundError)
     def missing_file(e):
@@ -65,7 +113,7 @@ def create_app():
     @app.get("/portal")
     def portal_page():
         return render_template("portal.html", scenarios=list(list_scenarios()),
-                               can_submit=bool(PORTAL_REPO and PORTAL_TOKEN), repo=PORTAL_REPO)
+                               can_submit=False, repo=PORTAL_REPO)
 
     def _portal_request():
         body = request.get_json(silent=True) or {}
@@ -75,7 +123,7 @@ def create_app():
 
     def _portal_unexpected(e):
         """Never a bare HTML 500: the page must be able to show what went wrong. Details go to the pod log."""
-        app.logger.exception("portal request failed")
+        app.logger.warning("offline preview failed: %s", type(e).__name__)
         msg = scrub(f"{type(e).__name__}: {e}", PORTAL_TOKEN)[:250]
         return jsonify({"ok": False, "errors": [f"unexpected error ({msg}). See: kubectl logs deploy/placement-optimiser-eu-west -n placement-optimiser"]}), 500
 
@@ -98,21 +146,7 @@ def create_app():
 
     @app.post("/api/portal/submit")
     def portal_submit():
-        if not (PORTAL_REPO and PORTAL_TOKEN):
-            return jsonify({"ok": False, "errors": ["the portal cannot open pull requests: PORTAL_REPO / GITHUB_TOKEN are not configured"]}), 503
-        spec, scenario, solver = _portal_request() 
-        try:
-            if scenario not in list_scenarios():
-                raise PortalError(f"unknown scenario '{scenario}'; choose one of {list(list_scenarios())}")
-            branch, url = with_clone(PORTAL_REPO, PORTAL_TOKEN,
-                                     lambda p: onboard(spec, scenario, p, github_open_pr(PORTAL_REPO, PORTAL_TOKEN), solver=solver, token=PORTAL_TOKEN))
-            if not branch:
-                raise PortalError("nothing to propose: the config-repo already contains this service")
-            return jsonify({"ok": True, "branch": branch, "pull_request": url})
-        except (PortalError, ExportError) as e:
-            return jsonify({"ok": False, "errors": getattr(e, "messages", [str(e)])}), 400
-        except Exception as e:                                    # noqa: BLE001
-            return _portal_unexpected(e)
+        return jsonify({"ok": False, "errors": ["Scenario preview is offline. Use a validated snapshot intent."]}), 503
 
     @app.get("/api/scenarios")
     def api_scenarios():
@@ -142,6 +176,10 @@ def create_app():
 
     @app.get("/metrics")
     def prom_metrics():
+        if os.environ.get("PLACEMENT_MODE", "offline") != "offline":
+            from integration.metrics import render
+            return Response("placement_snapshot_mode 1\n" + render(os.environ.get("NT548_METRICS_ARTIFACT")),
+                            mimetype="text/plain; version=0.0.4")
         # Use the SAME instance as the API (built-in + catalog services). The baseline plan is recomputed when the first
         # scrape arrives or when the catalog gained/lost a service, so a newly onboarded service shows up in Grafana.
         inst = _instance(_params())

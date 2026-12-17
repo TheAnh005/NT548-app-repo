@@ -171,7 +171,7 @@ class CatalogCache:
 
     def catalog(self):
         with self._lock:
-            if time.time() - self._at > self.ttl:
+            if time.time() - self._at >= self.ttl:
                 try:
                     self._catalog = self.loader()
                 except Exception:                                # noqa: BLE001 - soft failure by design
