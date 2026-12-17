@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_sha:
-        description: "Full, reviewed commit SHA currently on main"
+        description: "Reviewed main SHA for release. Leave empty to run CI only."
         type: string
-        required: true
+        required: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Validate explicit release request
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && inputs.release_sha != ''
         env:
           RELEASE_SHA: ${{ inputs.release_sha }}
           RELEASE_ENABLED: ${{ vars.NT548_GHCR_RELEASE_ENABLED }}
@@ -124,8 +124,23 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+  ci-required:
+    name: ci-required
+    if: always()
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require tests and all image builds
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          test "$TEST_RESULT" = "success"
+          test "$BUILD_RESULT" = "success"
+
   publish:
-    needs: build
+    needs: ci-required
     if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release_sha == github.sha && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: nt548-release
