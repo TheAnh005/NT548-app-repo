@@ -5,16 +5,12 @@ on:
   push:
     branches: [main]
 
-# A newer push to the same PR cancels the older run; runs on main always finish.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
-
-env:
-  IMAGE_NAME: placement-optimiser
 
 jobs:
   test:
@@ -30,46 +26,62 @@ jobs:
       - run: python tests/test_exporter.py
       - run: python tests/test_catalog.py
       - run: python tests/test_portal.py
+      - run: python tests/test_optimization_contracts.py
 
   build:
     needs: test
     runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NT548_GHCR_RELEASE_ENABLED == 'true' && 'nt548-release' || 'nt548-ci' }}
     permissions:
       contents: read
-      packages: write            # push to ghcr.io with the built-in GITHUB_TOKEN
-    outputs:
-      tag: ${{ steps.meta.outputs.tag }}
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - image: placement-optimiser
+            context: .
+          - image: nt548-workload
+            context: demo
     steps:
       - uses: actions/checkout@v4
 
       - name: Compute image name and tag
-        id: meta
         run: |
           OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           TAG="${GITHUB_SHA::7}"
-          echo "IMAGE=ghcr.io/$OWNER/$IMAGE_NAME" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/$OWNER/${{ matrix.image }}" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build image
-        run: docker build -t "$IMAGE:$TAG" .
+        run: |
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE:$TAG" "${{ matrix.context }}"
 
       - name: Guardrail - image must not run as root
         run: |
           UID_IN_IMAGE=$(docker run --rm --entrypoint id "$IMAGE:$TAG" -u)
-          echo "container user id: $UID_IN_IMAGE"
           test "$UID_IN_IMAGE" != "0"
 
-      - name: Smoke test - container starts and answers
+      - name: Smoke test - optimiser
+        if: matrix.image == 'placement-optimiser'
         run: |
           docker run -d --name smoke -p 8000:8000 "$IMAGE:$TAG"
           trap 'docker logs smoke; docker rm -f smoke' EXIT
-          for i in $(seq 1 30); do curl -fs http://localhost:8000/healthz && break; sleep 1; done
-          curl -fs http://localhost:8000/healthz
-          curl -fs http://localhost:8000/metrics | grep -q placement_has_plan
+          curl --retry 10 --retry-connrefused -fs http://localhost:8000/healthz
+          curl -fs http://localhost:8000/metrics | grep -q 'placement_snapshot_mode 1'
+
+      - name: Smoke test - regional workload
+        if: matrix.image == 'nt548-workload'
+        run: |
+          docker run -d --name smoke -p 8080:8080 -e AWS_REGION=ap-southeast-1 -e CLUSTER_ID=singapore "$IMAGE:$TAG"
+          trap 'docker logs smoke; docker rm -f smoke' EXIT
+          curl --retry 10 --retry-connrefused -fs http://localhost:8080/readyz
+          curl -fs http://localhost:8080/work | grep -q ap-southeast-1
+          curl -fs http://localhost:8080/metrics | grep -q nt548_demo_requests_total
 
       - name: Trivy scan (fails on fixable HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
         with:
           image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
           format: table
@@ -78,45 +90,17 @@ jobs:
           severity: HIGH,CRITICAL
 
       - name: Log in to GHCR
-        if: github.event_name == 'push'
+        if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push image
-        if: github.event_name == 'push'
-        run: docker push "$IMAGE:$TAG"
-
-  deploy:
-    # Only on main. Does not touch the cluster: it edits config-repo, ArgoCD does the rest.
-    if: github.event_name == 'push'
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out config-repo
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository_owner }}/NT548-config-repo
-          token: ${{ secrets.CONFIG_REPO_TOKEN }}
-          path: config-repo
-
-      - name: Update image tag in config-repo
-        env:
-          TAG: ${{ needs.build.outputs.tag }}
+      - name: Publish image and report digest
+        if: github.repository == 'TheAnh005/NT548-app-repo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.NT548_GHCR_RELEASE_ENABLED == 'true'
         run: |
-          OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
-          cd config-repo
-          f=apps/placement-optimiser/values.yaml
-          test -f "$f" || { echo "missing $f in config-repo"; exit 1; }
-          sed -i -E "s|^(  repository: ).*|\1ghcr.io/$OWNER/$IMAGE_NAME|; s|^(  tag: ).*|\1\"$TAG\"|" "$f"
-          git diff --quiet && { echo "tag already $TAG, nothing to do"; exit 0; }
-          git config user.name "ci-bot"
-          git config user.email "ci-bot@users.noreply.github.com"
-          git commit -am "ci: placement-optimiser -> $TAG ($GITHUB_SHA)"
-          for i in 1 2 3; do
-            git pull --rebase origin main && git push origin HEAD:main && exit 0
-            sleep 3
-          done
-          exit 1
+          docker push "$IMAGE:$TAG"
+          reference=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$TAG")
+          case "$reference" in *@sha256:*) ;; *) exit 1 ;; esac
+          printf 'Immutable image: %s\n' "$reference" >> "$GITHUB_STEP_SUMMARY"
