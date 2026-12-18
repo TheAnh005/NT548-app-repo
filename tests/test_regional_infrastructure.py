@@ -1,6 +1,7 @@
 """Fixture-only optimizer and saved-plan integration tests."""
 from datetime import timedelta
 from importlib.util import module_from_spec, spec_from_file_location
+import os
 from pathlib import Path
 import unittest
 
@@ -10,7 +11,9 @@ from optimization.gitops import prepare_intent
 from optimization.infrastructure import DrainReceipt, ScaleApproval, regional_request
 from optimization.solvers import solve
 
-GATE_PATH = Path(__file__).resolve().parents[2] / "NT548-config-repo/infra/multi-region/scripts/plan_gate.py"
+CONFIG_ROOT = Path(os.environ.get("NT548_TEST_CONFIG_ROOT",
+                                  str(Path(__file__).resolve().parents[2] / "NT548-config-repo")))
+GATE_PATH = CONFIG_ROOT / "infra/multi-region/scripts/plan_gate.py"
 SPEC = spec_from_file_location("regional_plan_gate", GATE_PATH)
 GATE = module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
