@@ -45,6 +45,16 @@ jobs:
       - run: python tests/test_catalog.py
       - run: python tests/test_portal.py
       - run: python tests/test_optimization_contracts.py
+      - name: Checkout reviewed Config contracts for integration tests
+        uses: actions/checkout@v4
+        with:
+          repository: TheAnh005/NT548-config-repo
+          ref: b2658e139414f3af9299e24183fb9ebf6dccb654
+          path: config-contract
+          persist-credentials: false
+      - run: python -m unittest discover -s tests -p test_live_integration.py
+        env:
+          NT548_TEST_CONFIG_ROOT: ${{ github.workspace }}/config-contract
 
   build:
     needs: test

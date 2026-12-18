@@ -16,7 +16,7 @@ def export(directory: Path):
         # Git artifacts are full dumps of the contracts, including version and kind.
         for component in (schema, *schema.get("$defs", {}).values()):
             if "properties" in component:
-                component["required"] = sorted(component["properties"])
+                component["required"] = sorted(set(component["properties"]) - {"revalidation"})
         (directory / f"{name}.v1.json").write_text(
             json.dumps(schema, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n",
         )

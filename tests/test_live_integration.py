@@ -362,6 +362,10 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(result.status_code, 202)
                 self.assertEqual(result.json["status"], "INTENT_READY")
                 self.assertEqual(result.json["result"]["validator"], "VALIDATED")
+                handoff = client.get(path + "/intent", headers=headers)
+                self.assertEqual(handoff.json["intent"]["plan_id"], result.json["plan_id"])
+                self.assertEqual(handoff.json["request_id"], "regional-fixture")
+                self.assertEqual(client.get(path + "/intent").status_code, 401)
                 self.assertEqual(client.put(path, json=bod, headers=headers).json["plan_id"], result.json["plan_id"])
                 self.assertEqual(client.put(path, json={**bod, "solver": "greedy"}, headers=headers).status_code, 409)
                 self.assertEqual(client.get(path, headers=headers).json["status"], "INTENT_READY")
@@ -372,6 +376,39 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(results["snapshot_id"], snapshot.snapshot_id)
         self.assertTrue(all(item["feasible_witness"] for item in results["results"].values()))
         self.assertEqual(results["results"]["exhaustive"]["relative_incremental_cost_gap"], 0)
+
+    def test_expired_intent_uses_fresh_unchanged_placement(self):
+        from optimization.contracts import PromotionEvidence
+        from optimization.gitops import revalidate_intent, render_promotion
+
+        raw = mocked_deployment_payload()
+        original = OptimizationInputSnapshot.seal(raw)
+        intent = prepare_intent(original, solve(original, "exhaustive", now=NOW).plan, now=NOW)
+        after = intent.valid_until + timedelta(seconds=1)
+        expires = after + timedelta(seconds=90)
+        raw.update(base_revision="b" * 40, created_at=after, valid_until=expires)
+        for provenance in [*raw["sources"].values(),
+                           *(p["evidence"] for p in raw["workload_profiles"] + raw["routing_profiles"])]:
+            provenance.update(collected_at=after, valid_until=expires)
+        fresh = OptimizationInputSnapshot.seal(raw)
+        revived = revalidate_intent(original, fresh, intent, fresh.base_revision, now=after)
+        cluster = next(c for c, services in intent.workloads.items() if services)
+        service, workload = next(iter(intent.workloads[cluster].items()))
+        evidence = PromotionEvidence(plan_id=intent.plan_id, snapshot_id=intent.snapshot_id, cluster_id=cluster,
+                                     service_id=service, image_digest=workload.image_digest,
+                                     approved_revision=fresh.base_revision, checked_at=after, readiness_hash="c" * 64,
+                                     revalidation=revived)
+        result = render_promotion(original, intent, evidence, now=after, fresh=fresh)
+        self.assertEqual((result.snapshot_id, result.plan_id), (original.snapshot_id, intent.plan_id))
+        with self.assertRaises(ValueError):
+            render_promotion(original, intent, evidence, now=after)
+        with self.assertRaises(ValueError):
+            render_promotion(original, intent, evidence, now=expires, fresh=fresh)
+        with self.assertRaises(ValueError):
+            revalidate_intent(original, fresh, intent, "a" * 40, now=after)
+        raw["services"][0]["slo_ms"] += 1
+        with self.assertRaisesRegex(ValueError, "policy changed"):
+            revalidate_intent(original, OptimizationInputSnapshot.seal(raw), intent, fresh.base_revision, now=after)
 
 
 if __name__ == "__main__":

@@ -42,11 +42,14 @@ def put(path, payload):
 
 
 def api(config, *, kube=False):
+    transport = {}
     if kube:
         https_origin(config["origin"], private=True)
+        transport = {name: config.get(name) for name in ("client_cert", "client_key", "proxy")}
     return HTTPS(config["origin"], ca_file=config.get("ca_file"),
                  token=os.environ[config["token_env"]] if "token_env" in config else None,
-                 basic=(config["username"], os.environ[config["password_env"]]) if "username" in config else None)
+                 basic=(config["username"], os.environ[config["password_env"]]) if "username" in config else None,
+                 **transport)
 
 
 def session(config):
@@ -213,8 +216,19 @@ def command(name, config, data):
                                request=request, envelope=read(data["approval"]), key=key("approver"),
                                database=config["journal"], gate=config_gate(base), quota=quota)
     intent = DeploymentIntent.model_validate(read(data["intent"]))
-    if now >= intent.valid_until and name not in {"argo-sync", "health", "regional-health", "route-binding", "route"}:
+    fresh_promotion = name in {"ready", "promotion"} and bool(data.get("fresh_snapshot"))
+    if (now >= intent.valid_until and not fresh_promotion
+            and name not in {"argo-sync", "health", "regional-health", "route-binding", "route"}):
         raise ValueError("intent expired")
+    renewed = None
+    fresh = None
+    if fresh_promotion:
+        from optimization.gitops import revalidate_intent
+
+        binding(intent)
+        original = OptimizationInputSnapshot.model_validate(read(data["snapshot"]))
+        fresh = OptimizationInputSnapshot.model_validate(read(data["fresh_snapshot"]))
+        renewed = revalidate_intent(original, fresh, intent, data["approved_revision"], now=now)
     if name == "regional-request":
         approved = ScaleApproval.model_validate(read(data["scale_approval"]))
         if approved.drain:
@@ -263,6 +277,12 @@ def command(name, config, data):
                 raise ValueError("regional worker is not ready or lacks approved allocatable capacity")
         payload = {"plan_id": intent.plan_id, "snapshot_id": intent.snapshot_id, "cluster_id": cluster,
                    "workers": sorted(required), "nodes": nodes}
+        if renewed:
+            for service in intent.workloads[cluster]:
+                edge = config["routing"][service]["regions"][cluster]
+                if not probe_ip(edge["ipv4"], edge["origin"].removeprefix("https://"), region, edge.get("ca_file")):
+                    raise ValueError("regional HTTPS readiness failed")
+            payload["revalidation"] = renewed.model_dump(mode="json")
         return sign(payload, kind="readiness", key=key("readiness"), now=now, expires=now + timedelta(minutes=3))
     if name == "promotion":
         binding(intent)
@@ -272,6 +292,19 @@ def command(name, config, data):
         if (approval["plan_id"] != intent.plan_id or approval["snapshot_id"] != intent.snapshot_id
                 or approval["clusters"] != sorted(data["readiness"])):
             raise ValueError("promotion approval mismatch")
+        renewal_fields = renewed.model_dump(mode="json") if renewed else None
+        if (approval.get("revalidation") != renewal_fields
+                or renewed and approval["base_revision"] != data["approved_revision"]):
+            raise ValueError("promotion approval does not bind fresh evidence")
+        github = PullRequests(config["repository"], os.environ["NT548_GITHUB_APP_INSTALLATION_TOKEN"])
+        if renewed:
+            from base64 import b64decode
+
+            remote = github.request(f"/contents/intents/{intent.plan_id}.json",
+                                    query={"ref": approval["base_revision"]})
+            if (remote["encoding"] != "base64"
+                    or DeploymentIntent.model_validate_json(b64decode(remote["content"])) != intent):
+                raise ValueError("the approved Git revision does not contain the immutable intent")
         docs = {}
         checks = config["clusters"]
         all_placed = {cluster for cluster, workloads in intent.workloads.items() if workloads}
@@ -281,19 +314,18 @@ def command(name, config, data):
             signed = read(location)
             receipt = verify(signed, kind="readiness", key=key("readiness"), now=now, max_age=timedelta(minutes=3))
             if (receipt["plan_id"] != intent.plan_id or receipt["snapshot_id"] != intent.snapshot_id
-                    or receipt["cluster_id"] != cluster or receipt["workers"] != sorted(intent.workers[cluster])):
+                    or receipt["cluster_id"] != cluster or receipt["workers"] != sorted(intent.workers[cluster])
+                    or receipt.get("revalidation") != renewal_fields):
                 raise ValueError("promotion readiness mismatch")
             for service, workload in intent.workloads[cluster].items():
                 details = PromotionEvidence(plan_id=intent.plan_id, snapshot_id=intent.snapshot_id, cluster_id=cluster,
                                             service_id=service, image_digest=workload.image_digest,
                                             approved_revision=approval["base_revision"], readiness_hash=digest(signed),
-                                            checked_at=datetime.fromisoformat(signed["at"]))
-                doc = render_promotion(snapshot, intent, details, now=now)
-                docs[f"promoted/{cluster}/{service}.json"] = doc.model_dump(mode="json")
+                                            checked_at=datetime.fromisoformat(signed["at"]), revalidation=renewed)
+                doc = render_promotion(snapshot, intent, details, now=now, fresh=fresh)
+                docs[f"promoted/{cluster}/{service}.json"] = doc.model_dump(mode="json", exclude_none=True)
         ticket = digest({"intent": intent.plan_id, "docs": docs})
-        return PullRequests(config["repository"], os.environ["NT548_GITHUB_APP_INSTALLATION_TOKEN"]).submit(
-            ticket, approval["base_revision"], docs, promotion=True,
-        )
+        return github.submit(ticket, approval["base_revision"], docs, promotion=True)
     if name in {"argo-sync", "health", "regional-health"}:
         service, region = data["service"], data["region"]
         cluster = config["clusters"][region]

@@ -139,5 +139,29 @@ def register(app):
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
             return jsonify(status="BLOCKED_OR_RETRY"), 503
 
+    @routes.get("/api/v1/requests/<request_id>/intent")
+    def approved_runner_handoff(request_id):
+        try:
+            settings, actor = identify()
+            if not actor:
+                return jsonify(status="UNAUTHORIZED"), 401
+            if not re.fullmatch(r"[a-z0-9-]{8,64}", request_id):
+                return jsonify(status="INVALID_ID"), 400
+            with closing(store(settings["status_db"])) as db:
+                row = db.execute("SELECT intent FROM requests WHERE actor=? AND id=?",
+                                 (actor["id"], request_id)).fetchone()
+            if not row or not row["intent"]:
+                return jsonify(status="NOT_FOUND"), 404
+            from optimization.contracts import DeploymentIntent
+            intent = DeploymentIntent.model_validate_json(row["intent"])
+            if datetime.now(timezone.utc) >= intent.valid_until:
+                return jsonify(status="EXPIRED"), 409
+            if not {service for group in intent.workloads.values() for service in group} <= set(actor["services"]):
+                return jsonify(status="FORBIDDEN_SCOPE"), 403
+            return jsonify(request_id=request_id, intent=intent.model_dump(mode="json")), 200, {
+                "Cache-Control": "no-store"}
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            return jsonify(status="BLOCKED_OR_RETRY"), 503
+
     app.register_blueprint(routes)
 
