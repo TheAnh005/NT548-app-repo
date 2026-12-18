@@ -107,7 +107,8 @@ def solve_ilp(snapshot, domains, timeout_seconds, now):
             break
         problem.setObjective(expression)
         try:
-            problem.solve(pulp.PULP_CBC_CMD(msg=False, timeLimit=remaining, threads=1,
+            # Leave CBC in serial mode. Passing threads=1 enables its parallel worker path.
+            problem.solve(pulp.PULP_CBC_CMD(msg=False, timeLimit=remaining,
                                             options=["randomSeed 1", "randomCbcSeed 1"]))
         except pulp.PulpSolverError:
             return SolveResult("SOLVER_ERROR", reasons=("CBC binary or execution unavailable",))
