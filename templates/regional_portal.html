@@ -1,61 +1,239 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NT548 Regional Requests</title>
-<style>
-  body { font: 1rem system-ui; max-width: 52rem; margin: 3rem auto; padding: 0 1rem; }
-  label { display: block; margin: 1rem 0; }
-  button, input, select { font: inherit; padding: .45rem; }
-  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f0f4f8; padding: 1rem; }
-</style>
-<h1>Regional deployment request</h1>
-<label>Access token <input id="token" type="password" autocomplete="off"></label>
-<button id="load" type="button">Load approved services</button>
-<form id="request">
-  <label>Request ID <input id="key" required pattern="[a-z0-9-]{8,64}"></label>
-  <label>Solver <select id="solver"><option value="ilp">ILP</option>
-    <option value="greedy">Greedy</option><option value="exhaustive">Exhaustive</option></select></label>
-  <button id="submit" disabled>Submit deployment request</button>
-</form>
-<h2>Approved services</h2>
-<pre id="services">Load your approved service specification and budget.</pre>
-<h2>Request result</h2>
-<pre id="result" role="status"></pre>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NT548 Regional deployment</title>
+  <style>
+    :root { color-scheme: light; color: #13232b; background: #f1f5f2; font: 1rem system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header { background: #153a36; color: #f7fcf9; padding: 1.6rem max(1rem, calc((100% - 70rem) / 2)); }
+    h1 { font-size: clamp(1.45rem, 3vw, 2.1rem); margin: 0; }
+    main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1rem; }
+    section, form { background: #fff; border: 1px solid #d0ded8; border-radius: .8rem; padding: clamp(1rem, 3vw, 1.65rem); margin-bottom: 1rem; }
+    fieldset { margin: 0 0 1rem; border: 0; padding: 0; }
+    legend, h2 { font-size: 1.2rem; font-weight: 700; margin: 0 0 .8rem; }
+    label { display: grid; gap: .35rem; font-size: .88rem; font-weight: 650; }
+    [hidden] { display: none !important; }
+    .grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+    .wide { grid-column: 1 / -1; }
+    .access { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+    .access label { flex: 1 1 16rem; }
+    input, select, button { width: 100%; min-width: 0; border-radius: .45rem; padding: .65rem .75rem; border: 1px solid #aabdb5; font: inherit; }
+    button { width: auto; color: white; background: #155b4a; border-color: #155b4a; font-weight: 650; cursor: pointer; }
+    button.secondary { color: #155b4a; background: #f2faf5; }
+    button:disabled { opacity: .5; cursor: default; }
+    input:focus-visible, select:focus-visible, button:focus-visible { outline: 3px solid #206fbc; outline-offset: 2px; }
+    .actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+    p { margin: .45rem 0; overflow-wrap: anywhere; }
+    .metrics, .table { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; white-space: nowrap; margin: .9rem 0; }
+    th, td { padding: .65rem .55rem; border-bottom: 1px solid #dee7e2; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .65rem; }
+    .metrics div { padding: .65rem .8rem; background: #eaf5ee; border-radius: .45rem; }
+    dt { font-size: .83rem; }
+    dd { margin: .25rem 0 0; font-weight: 650; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: .7rem; background: #eff4f1; }
+  </style>
+</head>
+<body>
+<header><h1>Regional deployment request</h1></header>
+<main>
+  <section class="access" aria-label="Access and catalog">
+    <label>Access token <input id="token" type="password" autocomplete="off"></label>
+    <label>Planning mode <select id="planning_mode"><option value="resources">Resource-based provisioning</option><option value="traffic">Traffic-based optimization</option></select></label>
+    <button id="load" type="button">Load approved services</button>
+    <p id="catalog-status" class="wide" role="status"></p>
+  </section>
+  <form id="request">
+    <fieldset id="inputs" disabled>
+      <legend>Workload requirements</legend>
+      <div class="grid">
+        <label>Request ID <input id="key" required pattern="[a-z0-9-]{8,64}" title="8–64 lowercase letters, digits or hyphens"></label>
+        <label>Approved service <select id="service_id" required></select></label>
+        <label>Solver <select id="solver"><option value="ilp">ILP</option><option value="greedy">Greedy</option><option value="exhaustive">Exhaustive</option></select></label>
+        <label class="wide">Approved immutable image digest <select id="image_digest" required></select></label>
+        <label>CPU request per Pod (mCPU) <input id="cpu_mcpu" type="number" min="1" required></label>
+        <label>CPU limit per Pod (mCPU) <input id="cpu_limit_mcpu" type="number" min="1" required></label>
+        <label>Memory request per Pod (MiB) <input id="memory_mib" type="number" min="1" required></label>
+        <label>Memory limit per Pod (MiB) <input id="memory_limit_mib" type="number" min="1" required></label>
+        <label id="rps_field" hidden>Expected traffic (RPS) <input id="rps" type="number" min="0.001" step="0.001" required disabled></label>
+        <label>Minimum replicas <input id="replica_floor" type="number" min="1" required></label>
+        <label>Maximum replicas <input id="replica_ceiling" type="number" min="1" max="100" required></label>
+        <label>Minimum regions <input id="min_regions" type="number" min="1" max="3" required></label>
+        <label id="slo_field" hidden>Latency SLO (ms) <input id="slo_ms" type="number" min="1" required disabled></label>
+        <label>Budget (USD per snapshot horizon) <input id="budget" type="number" min="0.000001" step="0.000001" required></label>
+      </div>
+    </fieldset>
+    <div class="actions">
+      <button id="preview" class="secondary" type="submit" disabled>Preview placement</button>
+      <button id="submit" type="button" disabled>Submit deployment request</button>
+    </div>
+  </form>
+  <section aria-labelledby="result-title">
+    <h2 id="result-title">Request result</h2>
+    <p id="result" role="status">Load the approved catalog to preview a placement.</p>
+    <p id="trace"></p>
+    <dl class="metrics" id="summary"></dl>
+    <div class="table" id="placements"></div>
+  </section>
+</main>
 <script>
   const byId = id => document.getElementById(id);
-  let serviceIds = [];
+  const numeric = ['cpu_mcpu', 'cpu_limit_mcpu', 'memory_mib', 'memory_limit_mib', 'replica_floor',
+    'replica_ceiling', 'min_regions'];
+  const usd = value => new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD', maximumFractionDigits: 6}).format(value / 1e6);
+  let catalog, preview, generation = 0;
+  let pending = false;
   const headers = () => ({Authorization: 'Bearer ' + byId('token').value, 'Content-Type': 'application/json'});
+  const requestPath = () => '/api/v1/requests/' + encodeURIComponent(byId('key').value);
   async function call(url, config) {
     const response = await fetch(url, {headers: headers(), cache: 'no-store', ...config});
     return [response.ok, await response.json()];
   }
+  function buttons() {
+    byId('preview').disabled = !catalog || pending;
+    byId('submit').disabled = !preview || pending;
+  }
+  function invalidate() {
+    generation++;
+    if (preview) byId('result').textContent = 'Inputs changed. Preview the placement again.';
+    preview = null;
+    byId('summary').replaceChildren();
+    byId('placements').replaceChildren();
+    byId('trace').textContent = '';
+    buttons();
+  }
+  function defaults() {
+    const service = catalog.services.find(item => item.service_id === byId('service_id').value);
+    const digests = catalog.approved_digests?.[service.service_id] || [service.image_digest];
+    byId('image_digest').replaceChildren(...digests.map(digest => new Option(digest, digest)));
+    [byId('image_digest').value, byId('budget').value] = [service.image_digest, catalog.budget_usd];
+    for (const name of numeric) byId(name).value = service[name];
+    const traffic = catalog.planning_mode === 'traffic';
+    byId('rps_field').hidden = byId('slo_field').hidden = !traffic;
+    byId('rps').disabled = byId('slo_ms').disabled = !traffic;
+    if (traffic) {
+      byId('slo_ms').value = service.slo_ms;
+      byId('rps').value = Math.max(.001, Object.values(service.demand.normal.milli_rps_by_origin)
+        .reduce((sum, value) => sum + value, 0) / 1000);
+    }
+    const policy = catalog.resource_policies?.[service.service_id];
+    if (policy) {
+      byId('cpu_limit_mcpu').max = byId('cpu_mcpu').max = policy.max_cpu_limit_mcpu;
+      byId('memory_limit_mib').max = byId('memory_mib').max = policy.max_memory_limit_mib;
+      byId('replica_floor').min = policy.min_replicas;
+      byId('replica_ceiling').max = policy.max_replicas;
+      byId('min_regions').min = policy.min_regions;
+    }
+  }
+  function metric(label, value) {
+    const box = document.createElement('div');
+    const term = document.createElement('dt');
+    const detail = document.createElement('dd');
+    term.textContent = label;
+    detail.textContent = value;
+    box.append(term, detail);
+    byId('summary').append(box);
+  }
+  function render(body) {
+    byId('result').textContent = [body.status, ...(body.reasons || body.result?.reasons || [])].join(' · ');
+    if (!body.result?.regions) return;
+    const result = body.result;
+    byId('trace').textContent = ['Request ' + body.request_id, 'Snapshot ' + body.snapshot_id,
+      'Plan ' + body.plan_id, 'Git ' + body.base_revision, 'Valid until ' + body.valid_until].join(' · ');
+    byId('summary').replaceChildren();
+    metric('Validator', result.validator);
+    if (result.planning_mode === 'resources') metric('Performance', 'Latency SLO and traffic cost not evaluated');
+    metric('Additional workers', result.additional_workers);
+    metric('Current baseline / ' + result.horizon_seconds / 3600 + ' h', usd(result.baseline_microusd));
+    metric('Estimated change', usd(result.cost.incremental_microusd));
+    metric('Estimated total', usd(result.cost.total_microusd));
+    const latency = Object.entries(result.weighted_mean_latency_ms).filter(([, ms]) => ms !== null);
+    if (latency.length) metric('Estimated mean latency', latency.map(([id, ms]) => id + ' · ' + ms + ' ms').join(', '));
+    metric('Solver used', result.solver_used);
+    const table = document.createElement('table');
+    const head = table.createTHead().insertRow();
+    for (const heading of ['Region', 'Replicas', 'CPU req / available / planned (mCPU)',
+      'RAM req / available / planned (MiB)', 'Existing workers', 'Added workers']) {
+      const cell = document.createElement('th'); cell.scope = 'col'; cell.textContent = heading; head.append(cell);
+    }
+    const rows = table.createTBody();
+    for (const r of result.regions) {
+      const row = rows.insertRow();
+      const replicas = Object.entries(r.replicas).map(([id, count]) => id + ' × ' + count).join(', ') || '0';
+      for (const value of [r.region, replicas, [r.cpu_required_mcpu, r.cpu_available_mcpu, r.cpu_planned_mcpu].join(' / '),
+        [r.memory_required_mib, r.memory_available_mib, r.memory_planned_mib].join(' / '),
+        r.existing_workers_used, r.additional_workers]) row.insertCell().textContent = value;
+    }
+    byId('placements').replaceChildren(table);
+  }
+  byId('token').addEventListener('input', () => {
+    catalog = null; byId('inputs').disabled = true; invalidate();
+  });
   byId('load').onclick = async () => {
-    byId('submit').disabled = true;
+    catalog = null;
+    byId('inputs').disabled = true;
+    invalidate();
+    const current = generation;
     try {
-      const [ok, body] = await call('/api/v1/regional-services');
-      byId('services').textContent = JSON.stringify(body, null, 2);
-      if (ok) {
-        serviceIds = body.services.map(service => service.service_id);
-        byId('submit').disabled = !serviceIds.length;
-      }
+      const [ok, body] = await call('/api/v1/regional-services?mode=' + byId('planning_mode').value);
+      if (current !== generation) return;
+      byId('catalog-status').textContent = ok ? 'Snapshot ' + body.snapshot_id : [body.status, ...(body.reasons || [])].join(' · ');
+      if (!ok) return;
+      catalog = body;
+      byId('service_id').replaceChildren(...body.services.map(item => new Option(item.service_id, item.service_id)));
+      byId('inputs').disabled = false;
+      defaults();
+      buttons();
     } catch {
-      byId('services').textContent = 'Could not retrieve the current deployment snapshot.';
+      byId('catalog-status').textContent = 'Could not retrieve the deployment snapshot.';
     }
   };
+  byId('service_id').onchange = defaults;
+  byId('planning_mode').onchange = () => {
+    catalog = null;
+    byId('inputs').disabled = true;
+    for (const id of [...numeric, 'slo_ms']) byId(id).removeAttribute('max');
+    byId('replica_floor').min = byId('min_regions').min = 1;
+    invalidate();
+    byId('catalog-status').textContent = 'Load the approved catalog for this planning mode.';
+  };
+  byId('request').addEventListener('input', invalidate);
   byId('request').onsubmit = async event => {
     event.preventDefault();
-    byId('submit').disabled = true;
-    try {
-      const [, result] = await call('/api/v1/requests/' + encodeURIComponent(byId('key').value), {
-        method: 'PUT', body: JSON.stringify({services: serviceIds, solver: byId('solver').value}),
-      });
-      byId('result').textContent = JSON.stringify(result, null, 2);
-    } catch {
-      byId('result').textContent = 'Request failed. Reuse the same request ID when retrying.';
-    } finally {
-      byId('submit').disabled = false;
+    if (!catalog || pending) return;
+    invalidate();
+    const current = generation;
+    const workload = Object.fromEntries(numeric.map(id => [id, byId(id).valueAsNumber]));
+    Object.assign(workload, {mode: catalog.planning_mode, service_id: byId('service_id').value,
+      image_digest: byId('image_digest').value, budget_microusd: Math.round(byId('budget').valueAsNumber * 1e6)});
+    if (workload.mode === 'traffic') {
+      workload.expected_milli_rps = Math.round(byId('rps').valueAsNumber * 1000);
+      workload.slo_ms = byId('slo_ms').valueAsNumber;
     }
+    pending = true; buttons();
+    try {
+      const [ok, body] = await call(requestPath() + '/preview', {
+        method: 'POST', body: JSON.stringify({source_snapshot_id: catalog.snapshot_id, solver: byId('solver').value, workload}),
+      });
+      if (current === generation) { render(body); if (ok) preview = body.plan_id; }
+    } catch {
+      byId('result').textContent = 'Preview failed. Check the connection and try again.';
+    } finally { pending = false; buttons(); }
+  };
+  byId('submit').onclick = async () => {
+    if (!preview || pending) return;
+    pending = true; buttons();
+    try {
+      const [ok, body] = await call(requestPath(), {method: 'PUT', body: JSON.stringify({preview_plan_id: preview})});
+      byId('result').textContent = [body.status, ...(body.reasons || []), body.pull_request?.url].filter(Boolean).join(' · ');
+      if (ok || ['PREVIEW_EXPIRED', 'PREVIEW_CHANGED'].includes(body.status)) preview = null;
+    } catch {
+      byId('result').textContent = 'Submit failed. Retry using the same request ID.';
+    } finally { pending = false; buttons(); }
   };
 </script>
+</body>
 </html>

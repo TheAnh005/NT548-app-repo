@@ -98,6 +98,30 @@ class InfraTests(unittest.TestCase):
         self.assertEqual(deletion, {'module.regional.aws_instance.worker["singapore-worker-02"]': "delete"})
         self.assertEqual(baseline + len(action) - len(deletion), 6)
 
+    def test_expired_scale_out_needs_fresh_proof_of_shortage(self):
+        snap, intent, approval = self.inputs()
+        current = snap.valid_until + timedelta(seconds=1)
+        payload = snap.model_dump(mode="python")
+        payload.update(created_at=current, valid_until=current + timedelta(minutes=2), base_revision="9" * 40)
+        evidence = list(payload["sources"].values()) + [p["evidence"] for p in
+                   (*payload["workload_profiles"], *payload["routing_profiles"])]
+        for item in evidence:
+            item.update(collected_at=current, valid_until=current + timedelta(minutes=2))
+        fresh = OptimizationInputSnapshot.seal(payload)
+        renewed_approval = approval.model_copy(update={"valid_until": current + timedelta(minutes=1)})
+        with self.assertRaisesRegex(ValueError, "cannot export intent"):
+            regional_request(snap, intent, renewed_approval, now=current)
+        request = regional_request(snap, intent, renewed_approval, now=current, fresh=fresh,
+                                   approved_revision=fresh.base_revision)
+        self.assertEqual(request["revalidation"]["snapshot_id"], fresh.snapshot_id)
+        self.assertEqual(request["tfvars"]["approval"]["add"], "singapore-worker-02")
+        self.assertEqual(request["tfvars"]["approval"]["id"], intent.plan_id)
+        payload["services"][0]["demand"]["normal"]["milli_rps_by_origin"]["vietnam"] = 1500
+        enough = OptimizationInputSnapshot.seal(payload)
+        with self.assertRaisesRegex(ValueError, "workers are insufficient"):
+            regional_request(snap, intent, renewed_approval, now=current, fresh=enough,
+                             approved_revision=enough.base_revision)
+
     def test_replace_delete_protected_or_wrong_region(self):
         request = regional_request(*self.inputs(remove=True), now=NOW)
         for index in (0, 1):

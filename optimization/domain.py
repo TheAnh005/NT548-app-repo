@@ -10,9 +10,13 @@ from .contracts import (
 
 @dataclass(frozen=True)
 class RouteOption:
-    profile: RoutingProfile
+    profile: RoutingProfile | None
     minimum_replicas: dict[str, int]
     latency_score: int
+
+    @property
+    def route_id(self):
+        return self.profile.profile_id if self.profile else None
 
 
 def eligible_node(cluster: RegionalClusterInventory, service: ServiceSpec, index: int) -> bool:
@@ -41,6 +45,8 @@ def matching_capacity(snapshot: OptimizationInputSnapshot, service: ServiceSpec,
 
 
 def profile_issues(snapshot: OptimizationInputSnapshot) -> tuple[str, ...]:
+    if snapshot.planning_mode == "resources":
+        return ()
     clusters = {cluster.cluster_id: cluster for cluster in snapshot.clusters}
     reasons = []
     for service in snapshot.services:
@@ -107,6 +113,10 @@ def route_option(snapshot: OptimizationInputSnapshot, service: ServiceSpec,
 
 
 def route_domains(snapshot: OptimizationInputSnapshot) -> dict[str, tuple[RouteOption, ...]]:
+    if snapshot.planning_mode == "resources":
+        return {service.service_id: (RouteOption(
+            None, {cluster_id: 1 for cluster_id, count in service.current_replicas.items() if count}, 0,
+        ),) for service in snapshot.services}
     return {
         service.service_id: tuple(
             option for profile in sorted(snapshot.routing_profiles, key=lambda item: item.profile_id)
@@ -134,7 +144,7 @@ def evaluate(snapshot: OptimizationInputSnapshot, workers: dict[str, int],
         transition += max(0, desired - current) * cluster.add_cost_microusd
         transition += max(0, current - desired) * cluster.remove_cost_microusd
         worker_changes += abs(desired - current)
-    usage = sum(route.profile.usage_cost_microusd for route in routes.values())
+    usage = sum(route.profile.usage_cost_microusd for route in routes.values() if route.profile)
     total = snapshot.fixed_cost_microusd + retained + added + transition + usage
     ledger = CostLedger(
         fixed_microusd=snapshot.fixed_cost_microusd, retained_workers_microusd=retained,
@@ -159,7 +169,7 @@ def build_plan(snapshot: OptimizationInputSnapshot, solver: SolverName, status: 
     return OptimizationPlan.seal(dict(
         snapshot_id=snapshot.snapshot_id, base_revision=snapshot.base_revision, created_at=now,
         solver=solver, status=status, worker_counts=workers, allocations=allocations,
-        routes={service_id: option.profile.profile_id for service_id, option in routes.items()},
+        routes={service_id: option.route_id for service_id, option in routes.items() if option.profile},
         cost=cost, objective=objective,
     ))
 

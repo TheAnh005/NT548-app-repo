@@ -11,7 +11,7 @@ from pydantic import AwareDatetime, Field, ValidationError
 from .contracts import (
     Contract, Count, DeploymentIntent, Hash, NodeKey, OptimizationInputSnapshot, Positive, canonical_hash,
 )
-from .gitops import prepare_intent
+from .gitops import prepare_intent, revalidate_intent
 
 REGIONAL_IDS = {"ap-southeast-1": "singapore", "ap-south-1": "mumbai", "ap-northeast-1": "tokyo"}
 InstanceID = Annotated[str, Field(pattern=r"^i-(?:[0-9a-f]{8}|[0-9a-f]{17})$")]
@@ -47,19 +47,27 @@ def worker_keys(cluster_id: str) -> tuple[str, ...]:
 
 
 def regional_request(snapshot: OptimizationInputSnapshot, intent: DeploymentIntent,
-                     approval: ScaleApproval, *, now: datetime | None = None) -> dict:
+                     approval: ScaleApproval, *, now: datetime | None = None,
+                     fresh: OptimizationInputSnapshot | None = None, approved_revision: str | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
-    regenerated = prepare_intent(snapshot, intent.plan, now=now)
+    renewed = None
+    if fresh is not None:
+        if not approved_revision:
+            raise ValueError("infrastructure revalidation requires the approved Git revision")
+        renewed = revalidate_intent(snapshot, fresh, intent, approved_revision, now=now)
+    regenerated = prepare_intent(snapshot, intent.plan, now=intent.validation.checked_at if renewed else now)
     if canonical_hash(intent.model_dump(mode="json", exclude={"validation"})) != canonical_hash(
         regenerated.model_dump(mode="json", exclude={"validation"})
     ) or (intent.validation.status != "VALIDATED" or intent.validation.errors
           or intent.validation.plan_id != intent.plan_id or intent.validation.snapshot_id != intent.snapshot_id):
         raise ValueError("intent differs from its independent validation")
+    validity = renewed.valid_until if renewed else regenerated.valid_until
     if ((approval.plan_id, approval.snapshot_id) != (intent.plan_id, intent.snapshot_id)
-            or not now < approval.valid_until <= regenerated.valid_until):
+            or not now < approval.valid_until <= validity):
         raise ValueError("approval is expired or does not identify the current intent")
+    current_snapshot = fresh or snapshot
     cluster_id = REGIONAL_IDS.get(approval.aws_region)
-    cluster = next((item for item in snapshot.clusters if item.aws_region == approval.aws_region), None)
+    cluster = next((item for item in current_snapshot.clusters if item.aws_region == approval.aws_region), None)
     if (cluster is None or cluster.cluster_id != cluster_id or cluster.architecture != "amd64"
             or cluster.worker_type != "t3.medium" or cluster.worker_floor != 1 or cluster.worker_vcpu != 2
             or cluster.worker_selector != {"platform.nt548/pool": cluster_id}
@@ -76,6 +84,12 @@ def regional_request(snapshot: OptimizationInputSnapshot, intent: DeploymentInte
     if len(added) + len(removed) > 1:
         raise ValueError("one worker action per region and intent is permitted")
     add, remove = next(iter(added), None), next(iter(removed), None)
+    if add and renewed:
+        from .solvers import solve
+
+        reuse = solve(current_snapshot, "ilp", now=now, additional_limit=0)
+        if reuse.status != "INFEASIBLE_PROVEN":
+            raise ValueError("fresh evidence does not prove that existing workers are insufficient")
     receipt = approval.drain
     if remove is not None:
         if (receipt is None or receipt.worker_key != remove or receipt.instance_id != approval.current_workers[remove]
@@ -86,9 +100,16 @@ def regional_request(snapshot: OptimizationInputSnapshot, intent: DeploymentInte
     elif receipt is not None:
         raise ValueError("a drain receipt requires a matching removal")
     ledger = intent.plan.cost
+    if renewed:
+        from .domain import evaluate, replica_counts, route_option
+
+        profiles = {(p.service_id, p.profile_id): p for p in current_snapshot.routing_profiles}
+        routes = {s.service_id: route_option(current_snapshot, s, profiles[s.service_id, intent.plan.routes[s.service_id]])
+                  for s in current_snapshot.services if s.service_id in intent.plan.routes}
+        ledger, _ = evaluate(current_snapshot, intent.plan.worker_counts, routes, replica_counts(intent.plan.allocations))
     if ledger.total_microusd > approval.total_cap_microusd or ledger.incremental_microusd > approval.incremental_cap_microusd:
         raise ValueError("intent forecast exceeds the infrastructure approval")
-    quota = snapshot.sources["quota"]
+    quota = current_snapshot.sources["quota"]
     quota_expiry = min(quota.valid_until, quota.collected_at + timedelta(minutes=30))
     variables = {
         "availability_zone": approval.availability_zone,
@@ -109,6 +130,7 @@ def regional_request(snapshot: OptimizationInputSnapshot, intent: DeploymentInte
         "snapshot_id": intent.snapshot_id, "base_revision": intent.base_revision,
         "tfvars": variables, "current_workers": approval.current_workers,
         "drain": receipt.model_dump(mode="json") if receipt else None,
+        **({"revalidation": renewed.model_dump(mode="json"), "approved_revision": approved_revision} if renewed else {}),
     }
 
 

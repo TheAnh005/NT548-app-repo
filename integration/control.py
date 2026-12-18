@@ -14,7 +14,8 @@ from .evidence import digest, verify
 STAGES = ("APPROVED", "INFRA_APPLIED", "REGIONAL_READY", "PROMOTION_PR", "ARGO_SYNCED", "WORKLOAD_HEALTHY", "ROUTED")
 
 
-def approval(envelope, *, key, now, intent, revision, region, serial, lineage, binary, plan_json, request):
+def approval(envelope, *, key, now, intent, revision, region, serial, lineage, binary, plan_json, request,
+             renewal=None):
     payload = verify(envelope, kind="terraform-approval", key=key, now=now, max_age=timedelta(minutes=15))
     expected = {
         "plan_id": intent.plan_id, "snapshot_id": intent.snapshot_id, "base_revision": intent.base_revision,
@@ -22,7 +23,14 @@ def approval(envelope, *, key, now, intent, revision, region, serial, lineage, b
         "binary_sha256": sha256(binary).hexdigest(), "plan_json_sha256": digest(plan_json),
         "request_sha256": digest(request),
     }
-    if (payload != expected or now >= intent.valid_until or request["tfvars"]["approval"]["id"] != intent.plan_id
+    valid_until = intent.valid_until
+    if renewal:
+        if request.get("revalidation") != renewal.model_dump(mode="json") or request.get("approved_revision") != revision:
+            raise ValueError("Terraform request is not bound to the independently revalidated revision")
+        valid_until = renewal.valid_until
+    elif request.get("revalidation"):
+        raise ValueError("fresh snapshot is required to verify this Terraform request")
+    if (payload != expected or now >= valid_until or request["tfvars"]["approval"]["id"] != intent.plan_id
             or request["snapshot_id"] != intent.snapshot_id or request["base_revision"] != intent.base_revision):
         raise ValueError("approval does not cover exact plan, intent, state and revision")
     return payload
@@ -94,7 +102,7 @@ def run_tool(cwd, args, *, timeout=90):
 
 
 def apply_saved(*, config, root, plan_path, request, intent, envelope, key, database, gate, quota, runner=run_tool,
-                now=None):
+                now=None, renewal=None):
     clock = (lambda: now) if now else (lambda: datetime.now(timezone.utc))
     region = request["aws_region"]
     slugs = {"ap-southeast-1": "singapore", "ap-south-1": "mumbai", "ap-northeast-1": "tokyo"}
@@ -117,7 +125,8 @@ def apply_saved(*, config, root, plan_path, request, intent, envelope, key, data
             current = json.loads(runner(root, ["terraform", "state", "pull"]))
             plan = json.loads(runner(root, ["terraform", "show", "-json", str(saved)]))
             approval(envelope, key=key, now=clock(), intent=intent, revision=revision, region=region,
-                     serial=current["serial"], lineage=current["lineage"], binary=binary, plan_json=plan, request=request)
+                     serial=current["serial"], lineage=current["lineage"], binary=binary, plan_json=plan, request=request,
+                     renewal=renewal)
             result = gate(plan, request, now=clock())
             fresh = quota()
             tfvars = request["tfvars"]
@@ -130,7 +139,8 @@ def apply_saved(*, config, root, plan_path, request, intent, envelope, key, data
             if sha256(saved.read_bytes()).hexdigest() != sha256(binary).hexdigest():
                 raise ValueError("approved binary was modified")
             approval(envelope, key=key, now=clock(), intent=intent, revision=revision, region=region,
-                     serial=current["serial"], lineage=current["lineage"], binary=binary, plan_json=plan, request=request)
+                     serial=current["serial"], lineage=current["lineage"], binary=binary, plan_json=plan, request=request,
+                     renewal=renewal)
             if result["apply_required"]:
                 runner(root, ["terraform", "apply", "-input=false", "-lock-timeout=30s", str(saved)], timeout=1800)
             return result

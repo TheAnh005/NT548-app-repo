@@ -32,6 +32,7 @@ Selector = Annotated[dict[Annotated[str, Field(pattern=r"^(?:[a-z0-9.-]+/)?[A-Za
                      Field(min_length=1)]
 SolverName = Literal["ilp", "greedy", "exhaustive"]
 Mode = Literal["deployment", "offline"]
+PlanningMode = Literal["traffic", "resources"]
 Status = Literal["OPTIMAL", "FEASIBLE_LIMIT", "FEASIBLE_HEURISTIC"]
 
 
@@ -156,7 +157,7 @@ class ServiceSpec(Contract):
     replica_floor: Positive
     replica_ceiling: Annotated[int, Field(strict=True, gt=0, le=100)]
     min_regions: Positive
-    slo_ms: Positive
+    slo_ms: Positive | None
     max_tail_bp: Bp
     max_error_bp: Bp
     current_replicas: dict[Key, Count]
@@ -189,6 +190,20 @@ class WorkloadProfile(Contract):
     memory_limit_mib: Positive
     sustainable_milli_rps: Positive
     evidence: Provenance
+
+
+class ResourcePolicy(Contract):
+    max_cpu_limit_mcpu: Positive
+    max_memory_limit_mib: Positive
+    min_replicas: Positive
+    max_replicas: Annotated[int, Field(strict=True, gt=0, le=100)]
+    min_regions: Positive
+
+    def permits(self, spec):
+        return (spec.cpu_limit_mcpu <= self.max_cpu_limit_mcpu
+                and spec.memory_limit_mib <= self.max_memory_limit_mib
+                and self.min_replicas <= spec.replica_floor <= spec.replica_ceiling <= self.max_replicas
+                and spec.min_regions >= self.min_regions)
 
 
 class RoutePath(Contract):
@@ -226,6 +241,8 @@ class RoutingProfile(Contract):
 class OptimizationInputSnapshot(HashedContract):
     snapshot_id: Hash
     mode: Mode
+    planning_mode: PlanningMode = Field(default="traffic", exclude_if=lambda value: value == "traffic")
+    resource_policies: dict[Key, ResourcePolicy] = Field(default_factory=dict, exclude_if=lambda value: not value)
     created_at: Timestamp
     valid_until: Timestamp
     base_revision: GitRevision
@@ -268,16 +285,25 @@ class OptimizationInputSnapshot(HashedContract):
                 raise ValueError("deployment image repository is outside the current admission policy")
             if not (set(service.allowed_clusters) | set(service.current_replicas)) <= cluster_ids:
                 raise ValueError("service refers to an unknown cluster")
-            if set(service.demand) != set(self.failed_clusters):
+            if self.planning_mode == "resources":
+                policy = self.resource_policies.get(service.service_id)
+                if service.slo_ms is not None or service.demand or not policy or not policy.permits(service):
+                    raise ValueError("resource request must satisfy catalog policy without demand or SLO")
+                continue
+            if service.slo_ms is None or set(service.demand) != set(self.failed_clusters):
                 raise ValueError("missing demand case")
             if not all(case.milli_rps_by_origin for case in service.demand.values()):
                 raise ValueError("a demand case cannot omit origins")
-        profiles = {(profile.service_id, profile.cluster_id) for profile in self.workload_profiles}
+        profiles = {(p.service_id, p.cluster_id, p.image_digest, p.worker_type, p.architecture,
+                     p.cpu_mcpu, p.memory_mib, p.cpu_limit_mcpu, p.memory_limit_mib) for p in self.workload_profiles}
         if len(profiles) != len(self.workload_profiles):
             raise ValueError("duplicate workload profile")
         routes = {(route.service_id, route.profile_id) for route in self.routing_profiles}
         if len(routes) != len(self.routing_profiles):
             raise ValueError("duplicate routing profile")
+        if self.planning_mode == "resources" and (profiles or routes or "demand" in self.sources
+                                                  or set(self.failed_clusters) != {"normal"}):
+            raise ValueError("resource planning cannot carry traffic or performance evidence")
         return self
 
     def issues(self, now: datetime, *, deployment: bool) -> tuple[str, ...]:
@@ -295,6 +321,8 @@ class OptimizationInputSnapshot(HashedContract):
             "demand": {"OBSERVED", "MEASURED", "ESTIMATED", "EXPERIMENTAL"},
             "pricing": {"OBSERVED"}, "policy": {"POLICY"},
         }
+        if self.planning_mode == "resources":
+            del classes["demand"]
         for name, allowed in classes.items():
             evidence = self.sources.get(name)
             if evidence is None:
@@ -308,10 +336,10 @@ class OptimizationInputSnapshot(HashedContract):
                     and now - evidence.collected_at >= timedelta(seconds=SOURCE_MAX_AGE[name]))
             ):
                 problems.append(f"{name} evidence is not eligible for deployment")
-        for name, profiles, allowed in (
+        for name, profiles, allowed in (() if self.planning_mode == "resources" else (
             ("workload", self.workload_profiles, {"PROFILED"}),
             ("routing", self.routing_profiles, {"MEASURED"}),
-        ):
+        )):
             if not profiles:
                 problems.append(f"missing {name} profiles")
             for profile in profiles:

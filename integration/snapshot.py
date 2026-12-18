@@ -48,8 +48,11 @@ def evidence(root, data, classification, source, at, until):
             "valid_until": until, "artifact_hash": retain(root, data)}
 
 
-def build(policy, inputs, *, aws, kube, prom, keys, root, now=None):
+def build(policy, inputs, *, aws, kube, prom, keys, root, now=None, deadline=None):
     start = now or datetime.now(timezone.utc)
+    expires = min(start + timedelta(seconds=120), deadline) if deadline else start + timedelta(seconds=120)
+    if start >= expires:
+        raise ValueError("pilot snapshot window is closed")
     scopes = policy["regions"]
     if set(scopes) != {"ap-southeast-1", "ap-south-1", "ap-northeast-1"}:
         raise ValueError("all three production regions are required")
@@ -67,6 +70,17 @@ def build(policy, inputs, *, aws, kube, prom, keys, root, now=None):
         cap = quota[region]
         # Only approved, authenticated capacity profiles may describe a prospective worker.
         proposals = []
+        if cfg["max_add"]:
+            worker_zones = {node["availability_zone"] for node in tf["nodes"].values() if node["role"] == "worker"}
+            if len(worker_zones) != 1:
+                raise ValueError("prospective worker requires one approved availability zone")
+            zone, = worker_zones
+            actual = aws.client("ec2", region_name=region).describe_instance_type_offerings(
+                LocationType="availability-zone", Filters=[{"Name": "location", "Values": [zone]},
+                                                            {"Name": "instance-type", "Values": [tf["worker_type"]]}])
+            if not any(row["InstanceType"] == tf["worker_type"] and row["Location"] == zone
+                       for row in actual["InstanceTypeOfferings"]):
+                raise ValueError("proposed worker type is not offered in the approved availability zone")
         for signed in inputs.get("worker_slots", {}).get(region, []):
             candidate = verify(signed, kind="worker-slot", key=keys["profiler"], now=start, max_age=timedelta(days=7))
             if (candidate["region"] != region or candidate["worker_type"] != tf["worker_type"]
@@ -160,7 +174,7 @@ def build(policy, inputs, *, aws, kube, prom, keys, root, now=None):
                "quota": (quota, "OBSERVED", 1800), "demand": (demand, "OBSERVED", 900),
                "pricing": (pricing, "OBSERVED", 86400), "policy": (policy, "POLICY", 3600)}
     result = OptimizationInputSnapshot.seal({
-        "mode": "deployment", "created_at": created, "valid_until": start + timedelta(seconds=120),
+        "mode": "deployment", "created_at": created, "valid_until": expires,
         "base_revision": policy["base_revision"], "horizon_seconds": policy["horizon_seconds"],
         "fixed_cost_microusd": quote(pricing, policy["fixed_charges"]),
         "baseline_cost_microusd": quote(pricing, policy["baseline_charges"]),
