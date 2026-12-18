@@ -42,11 +42,14 @@ def put(path, payload):
 
 
 def api(config, *, kube=False):
+    transport = {}
     if kube:
         https_origin(config["origin"], private=True)
+        transport = {name: config.get(name) for name in ("client_cert", "client_key", "proxy")}
     return HTTPS(config["origin"], ca_file=config.get("ca_file"),
                  token=os.environ[config["token_env"]] if "token_env" in config else None,
-                 basic=(config["username"], os.environ[config["password_env"]]) if "username" in config else None)
+                 basic=(config["username"], os.environ[config["password_env"]]) if "username" in config else None,
+                 **transport)
 
 
 def session(config):

@@ -6,7 +6,7 @@ import ssl
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -27,7 +27,8 @@ def https_origin(url, *, private=False):
 
 
 class HTTPS:
-    def __init__(self, origin, *, ca_file=None, token=None, basic=None, timeout=8):
+    def __init__(self, origin, *, ca_file=None, token=None, basic=None, timeout=8,
+                 client_cert=None, client_key=None, proxy=None):
         self.origin = https_origin(origin)
         auth = f"Bearer {token}" if token else None
         if basic:
@@ -36,7 +37,11 @@ class HTTPS:
         if auth:
             self.headers["Authorization"] = auth
         self.timeout = timeout
-        self.opener = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=ca_file)))
+        context = ssl.create_default_context(cafile=ca_file)
+        if client_cert:
+            context.load_cert_chain(client_cert, client_key)
+        overrides = [ProxyHandler({"https": proxy})] if proxy else []
+        self.opener = build_opener(*overrides, NoRedirect(), HTTPSHandler(context=context))
 
     def request(self, path, *, query=None, method="GET", payload=None, json_response=True):
         if not path.startswith("/") or path.startswith("//") or "?" in path or "#" in path:
