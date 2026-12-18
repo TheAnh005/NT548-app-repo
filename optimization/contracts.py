@@ -403,6 +403,13 @@ class DeploymentIntent(Contract):
     routing: dict[Key, dict[Key, Weight]]
 
 
+class PromotionRevalidation(Contract):
+    snapshot_id: Hash
+    plan_id: Hash
+    checked_at: Timestamp
+    valid_until: Timestamp
+
+
 class PromotionEvidence(Contract):
     plan_id: Hash
     snapshot_id: Hash
@@ -412,6 +419,7 @@ class PromotionEvidence(Contract):
     approved_revision: GitRevision
     readiness_hash: Hash
     checked_at: Timestamp
+    revalidation: PromotionRevalidation | None = None
 
 
 class PromotedWorkload(Contract):

@@ -45,6 +45,7 @@ jobs:
       - run: python tests/test_catalog.py
       - run: python tests/test_portal.py
       - run: python tests/test_optimization_contracts.py
+      - run: python -m unittest discover -s tests -p test_live_integration.py
 
   build:
     needs: test

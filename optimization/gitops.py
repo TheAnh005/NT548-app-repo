@@ -3,9 +3,9 @@ from datetime import datetime, timezone
 
 from .contracts import (
     DeploymentIntent, OptimizationInputSnapshot, OptimizationPlan, PromotedWorkload,
-    PromotionEvidence, WorkloadValues, canonical_hash,
+    PromotionEvidence, PromotionRevalidation, WorkloadValues, canonical_hash,
 )
-from .domain import replica_counts
+from .domain import build_plan, replica_counts, route_option
 from .validator import validate
 
 
@@ -41,10 +41,7 @@ def prepare_intent(snapshot: OptimizationInputSnapshot, plan: OptimizationPlan, 
     )
 
 
-def render_promotion(snapshot: OptimizationInputSnapshot, intent: DeploymentIntent,
-                     evidence: PromotionEvidence, *, now: datetime | None = None) -> PromotedWorkload:
-    """Render only. The protected workflow must verify the approval and live evidence."""
-    now = now or datetime.now(timezone.utc)
+def checked_intent(snapshot, intent, now):
     regenerated = prepare_intent(snapshot, intent.plan, now=now)
     receipt = intent.validation
     if (receipt.status != "VALIDATED" or receipt.errors or receipt.plan_id != intent.plan_id
@@ -55,10 +52,52 @@ def render_promotion(snapshot: OptimizationInputSnapshot, intent: DeploymentInte
         intent.model_dump(mode="json", exclude={"validation"})
     ):
         raise ValueError("intent differs from the validated plan")
+
+
+def revalidate_intent(original, fresh, intent, approved_revision, *, now):
+    """Validate the immutable decision against currently observed resources."""
+    checked_intent(original, intent, intent.validation.checked_at)
+    if (intent.validation.checked_at >= fresh.created_at or fresh.base_revision != approved_revision
+            or fresh.snapshot_id == original.snapshot_id or original.horizon_seconds != fresh.horizon_seconds
+            or original.budget_microusd != fresh.budget_microusd or original.failed_clusters != fresh.failed_clusters):
+        raise ValueError("promotion requires fresh data on the approved Git revision and unchanged policy")
+    original_specs = {s.service_id: s.model_dump(exclude={"demand", "current_replicas"}) for s in original.services}
+    fresh_specs = {s.service_id: s.model_dump(exclude={"demand", "current_replicas"}) for s in fresh.services}
+    if original_specs != fresh_specs:
+        raise ValueError("service policy changed; create a new intent")
+    profiles = {(p.service_id, p.profile_id): p for p in fresh.routing_profiles}
+    routes = {}
+    for service in fresh.services:
+        profile = profiles.get((service.service_id, intent.plan.routes[service.service_id]))
+        option = route_option(fresh, service, profile) if profile else None
+        if option is None:
+            raise ValueError("approved route no longer satisfies demand or SLO")
+        routes[service.service_id] = option
+    plan = build_plan(fresh, intent.plan.solver, "FEASIBLE_LIMIT", fresh.created_at,
+                      intent.plan.worker_counts, routes, intent.plan.allocations)
+    current = prepare_intent(fresh, plan, now=now)
+    if (current.workers, current.workloads, current.routing) != (intent.workers, intent.workloads, intent.routing):
+        raise ValueError("approved placement changed; create a new intent")
+    return PromotionRevalidation(snapshot_id=fresh.snapshot_id, plan_id=plan.plan_id,
+                                 checked_at=fresh.created_at, valid_until=fresh.deployment_valid_until())
+
+
+def render_promotion(snapshot: OptimizationInputSnapshot, intent: DeploymentIntent,
+                     evidence: PromotionEvidence, *, now: datetime | None = None,
+                     fresh: OptimizationInputSnapshot | None = None) -> PromotedWorkload:
+    """Render only. The protected workflow verifies approval and readiness."""
+    now = now or datetime.now(timezone.utc)
+    if fresh is None:
+        checked_intent(snapshot, intent, now)
+        valid_window = evidence.revalidation is None and evidence.checked_at <= now < intent.valid_until
+    else:
+        renewed = revalidate_intent(snapshot, fresh, intent, evidence.approved_revision, now=now)
+        valid_window = (evidence.revalidation == renewed and
+                        renewed.checked_at <= evidence.checked_at <= now < renewed.valid_until)
     workload = intent.workloads.get(evidence.cluster_id, {}).get(evidence.service_id)
     if (not workload or evidence.plan_id != intent.plan_id or evidence.snapshot_id != intent.snapshot_id
             or evidence.image_digest != workload.image_digest
-            or not intent.plan.created_at <= receipt.checked_at <= evidence.checked_at <= now < intent.valid_until):
+            or not valid_window or not intent.validation.checked_at <= evidence.checked_at):
         raise ValueError("promotion evidence does not match the intent or is outside its validity window")
     return PromotedWorkload(
         cluster_id=evidence.cluster_id, service_id=evidence.service_id, plan_id=intent.plan_id,
