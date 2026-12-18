@@ -10,6 +10,24 @@ from optimization.domain import profile_issues
 from .collectors import deployment_replicas, ec2_quota, kube_capacity, prices, prometheus, quote, amount
 from .evidence import digest, utc, verify
 from .telemetry import k6_profile, route_paths
+from .clients import https_origin
+
+
+DIRECT_PREFIX = "regional-direct-"
+
+
+def regional_target(route, regions):
+    """Bind regional-only observations to the configured HTTPS destination."""
+    if not route["profile_id"].startswith(DIRECT_PREFIX):
+        raise ValueError("regional-only profiles require distinct identifiers")
+    destination, = route["weights"]
+    if (route["weights"][destination] != 100 or set(route["required_clusters"]) != {destination}
+            or set(route["destinations"]) != {"normal"}):
+        raise ValueError("regional-only profiles must select one HTTPS origin without failover claims")
+    region, = route["destinations"]["normal"]
+    if regions[region]["cluster_id"] != destination:
+        raise ValueError("regional endpoint and placement cluster disagree")
+    return https_origin(regions[region]["https_origin"])
 
 
 def retain(root, payload):
@@ -95,13 +113,23 @@ def build(policy, inputs, *, aws, kube, prom, keys, root, now=None):
                                    minimum_seconds=60, min_requests=200, max_error_bp=service["max_error_bp"],
                                    monitoring=value["monitoring"]))
     by_region = {region: cfg["cluster_id"] for region, cfg in scopes.items()}
+    routing_mode = policy.get("routing_mode", "weighted")
+    if routing_mode not in {"weighted", "regional-only"}:
+        raise ValueError("unsupported deployment routing mode")
     for signed in inputs["routes"]:
-        value = verify(signed, kind="route-samples", key=keys["prober"], now=start, max_age=timedelta(minutes=30))
+        regional = routing_mode == "regional-only"
+        kind = "regional-direct-samples" if regional else "route-samples"
+        value = verify(signed, kind=kind, key=keys["prober"], now=start, max_age=timedelta(minutes=30))
         signed_identity = value["identity"]
         route = policy["route_candidates"][signed_identity["profile_id"]]
         service = service_map[route["service_id"]]
         if signed_identity != {k: route[k] for k in ("service_id", "image_digest", "profile_id", "weights")}:
             raise ValueError("sampled routing candidate differs from policy")
+        if regional:
+            if value.get("target") != regional_target(route, scopes):
+                raise ValueError("measured regional URL differs from approved HTTPS origin")
+        elif signed_identity["profile_id"].startswith(DIRECT_PREFIX):
+            raise ValueError("direct regional probes cannot attest weighted routing")
         paths = {}
         for case, origins in service["demand"].items():
             paths[case] = {}
@@ -124,7 +152,7 @@ def build(policy, inputs, *, aws, kube, prom, keys, root, now=None):
             observed_charges[price_name] = str(units_per_second * policy["horizon_seconds"])
         routes.append({**profiles_data, "paths": paths, "slo_threshold_ms": service["slo_ms"],
                        "usage_cost_microusd": quote(pricing, observed_charges),
-                       "evidence": evidence(root, signed, "MEASURED", "approved:http-sample-window",
+                       "evidence": evidence(root, signed, "MEASURED", "approved:" + kind,
                                             utc(signed["at"]), utc(signed["expires"]))})
     created = now or datetime.now(timezone.utc)
     windows = {"inventory": ({"terraform": inputs["inventory"], "observed": inventory,

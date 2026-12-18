@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from time import perf_counter
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, render_template, request
 
 from optimization.contracts import OptimizationInputSnapshot
 from optimization.gitops import prepare_intent
@@ -46,6 +47,28 @@ def register(app):
         return settings, authorized(header.removeprefix("Bearer ") if header.startswith("Bearer ") else "",
                                     settings["identities"])
 
+    @routes.get("/regional-portal")
+    def regional_page():
+        return render_template("regional_portal.html"), 200, {"Cache-Control": "no-store"}
+
+    @routes.get("/api/v1/regional-services")
+    def regional_services():
+        try:
+            settings, actor = identify()
+            if not actor:
+                return jsonify(status="UNAUTHORIZED"), 401
+            snapshot = OptimizationInputSnapshot.model_validate_json(Path(settings["snapshot"]).read_bytes())
+            issues = snapshot.issues(datetime.now(timezone.utc), deployment=True)
+            if issues:
+                return jsonify(status="DATA_BLOCKED", reasons=issues), 422
+            services = {service.service_id for service in snapshot.services}
+            if not services <= set(actor["services"]):
+                return jsonify(status="FORBIDDEN_SCOPE"), 403
+            return jsonify(snapshot_id=snapshot.snapshot_id, budget_usd=snapshot.budget_microusd / 1e6,
+                           services=[service.model_dump(mode="json") for service in snapshot.services])
+        except (OSError, TypeError, ValueError, KeyError):
+            return jsonify(status="BLOCKED_OR_RETRY"), 503
+
     @routes.route("/api/v1/requests/<request_id>", methods=["PUT", "GET"])
     def regional_request(request_id):
         try:
@@ -75,6 +98,7 @@ def register(app):
                 fingerprint = digest(body)
                 if row and row["payload"] != fingerprint:
                     return jsonify(status="IDEMPOTENCY_CONFLICT"), 409
+                elapsed_ms = None
                 if row and row["status"] == "PR_OPEN":
                     return jsonify(status=row["status"], plan_id=row["ticket"], detail=row["detail"])
                 if row and row["intent"]:
@@ -87,7 +111,9 @@ def register(app):
                     all_services = {service.service_id for service in snapshot.services}
                     if set(body["services"]) != all_services or not all_services <= set(actor["services"]):
                         return jsonify(status="FORBIDDEN_SCOPE"), 403
+                    start = perf_counter()
                     outcome = solve(snapshot, body["solver"])
+                    elapsed_ms = round((perf_counter() - start) * 1000, 3)
                     if outcome.plan is None:
                         return jsonify(status=outcome.status), 422
                     intent = prepare_intent(snapshot, outcome.plan)
@@ -97,16 +123,19 @@ def register(app):
                     )
                     if not written.rowcount:
                         return jsonify(status="RETRY"), 409
+                summary = {"snapshot_id": intent.snapshot_id, "cost": intent.plan.cost.model_dump(mode="json"),
+                           "objective": intent.plan.objective, "placements": intent.plan.allocations,
+                           "workers": intent.workers, "validator": intent.validation.status, "solve_ms": elapsed_ms}
                 bot = os.environ.get("NT548_GITHUB_APP_INSTALLATION_TOKEN", "")
                 if not bot:
-                    return jsonify(status="INTENT_READY", plan_id=intent.plan_id), 202
+                    return jsonify(status="INTENT_READY", plan_id=intent.plan_id, result=summary), 202
                 pull = PullRequests(settings["repository"], bot).submit(
                     intent.plan_id, intent.base_revision,
                     {f"intents/{intent.plan_id}.json": intent.model_dump(mode="json")},
                 )
                 db.execute("UPDATE requests SET status=?,detail=? WHERE actor=? AND id=?",
                            ("PR_OPEN", str(pull["number"]), *identity))
-                return jsonify(status="PR_OPEN", plan_id=intent.plan_id, pull_request=pull), 202
+                return jsonify(status="PR_OPEN", plan_id=intent.plan_id, pull_request=pull, result=summary), 202
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
             return jsonify(status="BLOCKED_OR_RETRY"), 503
 

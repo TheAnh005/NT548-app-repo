@@ -115,6 +115,7 @@ def command(name, config, data):
                             expected=set(endpoint["expected_regions"]), count=data["count"])
     if name == "seal-measurement":
         kinds = {"k6-profile": ("profiler", timedelta(hours=24)), "route-samples": ("prober", timedelta(minutes=15)),
+                 "regional-direct-samples": ("prober", timedelta(minutes=15)),
                  "worker-slot": ("profiler", timedelta(hours=24))}
         role, ttl = kinds[data["kind"]]
         # Only the trusted measurement runner may sign raw k6/probe artifacts from an approved collection window.
@@ -212,7 +213,7 @@ def command(name, config, data):
                                request=request, envelope=read(data["approval"]), key=key("approver"),
                                database=config["journal"], gate=config_gate(base), quota=quota)
     intent = DeploymentIntent.model_validate(read(data["intent"]))
-    if now >= intent.valid_until and name not in {"argo-sync", "health", "route-binding", "route"}:
+    if now >= intent.valid_until and name not in {"argo-sync", "health", "regional-health", "route-binding", "route"}:
         raise ValueError("intent expired")
     if name == "regional-request":
         approved = ScaleApproval.model_validate(read(data["scale_approval"]))
@@ -293,7 +294,7 @@ def command(name, config, data):
         return PullRequests(config["repository"], os.environ["NT548_GITHUB_APP_INSTALLATION_TOKEN"]).submit(
             ticket, approval["base_revision"], docs, promotion=True,
         )
-    if name in {"argo-sync", "health"}:
+    if name in {"argo-sync", "health", "regional-health"}:
         service, region = data["service"], data["region"]
         cluster = config["clusters"][region]
         permitted = verify(read(data["approval"]), kind="release-approval", key=key("approver"), now=now,
@@ -312,6 +313,16 @@ def command(name, config, data):
                                   cluster=cluster, workload=workload, plan_id=intent.plan_id)
         route = config["routing"][service]
         edge = route["regions"][cluster]
+        if name == "regional-health":
+            if config.get("routing_mode") != "regional-only":
+                raise ValueError("regional attestation requires the approved regional-only scope")
+            domain = edge["origin"].removeprefix("https://").rstrip("/")
+            if not probe_ip(edge["ipv4"], domain, region, edge.get("ca_file")):
+                raise ValueError("regional endpoint failed its HTTPS identity or readiness gate")
+            health.update(https_origin=edge["origin"], ipv4=edge["ipv4"], tls_verified=True,
+                          revision=data["revision"])
+            return sign(health, kind="regional-workload-health", key=key("readiness"),
+                        now=now, expires=now + timedelta(minutes=3))
         if not all(probe_ip(edge["ipv4"], domain, region, edge.get("ca_file"))
                    for domain in (edge["origin"].removeprefix("https://").rstrip("/"), route["name"])):
             raise ValueError("regional endpoint failed identity, readiness or certificate verification")
@@ -345,7 +356,7 @@ def main():
                         "observe-distribution", "argo-project", "argo-cluster", "argo-rbac", "calibration",
                         "record", "resolve-lock", "metrics", "ingress", "approval-binding",
                         "regional-request", "apply-bootstrap", "apply-saved", "ready", "promotion",
-                        "argo-sync", "health", "route-binding", "route"))
+                        "argo-sync", "health", "regional-health", "route-binding", "route"))
     parser.add_argument("config")
     parser.add_argument("input")
     parser.add_argument("output")
