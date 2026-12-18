@@ -279,6 +279,10 @@ class IntegrationTests(unittest.TestCase):
                   "global_host": "demo.example.invalid.", "tls_verified": True}
         desired = desired_records(intent, "demo-work", config, {cluster: signed(health, "workload-health")},
                                   key=KEY, now=NOW)
+        direct_plan = intent.plan.model_copy(update={"routes": {"demo-work": "regional-direct-" + cluster}})
+        direct = intent.model_copy(update={"plan": direct_plan})
+        with self.assertRaisesRegex(ValueError, "cannot publish weighted"):
+            desired_records(direct, "demo-work", {}, {}, key=KEY, now=NOW)
         with self.assertRaisesRegex(ValueError, "sustainable capacity"):
             capacity_for_release(snap, intent, "demo-work", now=NOW)
         raw["services"][0]["current_replicas"] = {cluster: workload.replicas}
@@ -292,6 +296,18 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(verify_distribution(rows, {cluster: 1.0}, minimum=20, tolerance=0.05), {cluster: 1.0})
         with self.assertRaisesRegex(ValueError, "calibrated"):
             verify_distribution(rows, {cluster: 0.5, "other": 0.5}, minimum=20, tolerance=0.05)
+
+    def test_regional_only_evidence_has_exact_single_endpoint(self):
+        from integration.snapshot import regional_target
+
+        route = {"profile_id": "regional-direct-singapore", "weights": {"singapore": 100},
+                 "required_clusters": ["singapore"], "destinations": {"normal": ["ap-southeast-1"]}}
+        regions = {"ap-southeast-1": {"cluster_id": "singapore", "https_origin": "https://demo.example.org"}}
+        self.assertEqual(regional_target(route, regions), "https://demo.example.org")
+        with self.assertRaisesRegex(ValueError, "without failover"):
+            regional_target({**route, "destinations": {**route["destinations"], "failure": ["ap-south-1"]}}, regions)
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            regional_target({**route, "weights": {"tokyo": 100}, "required_clusters": ["tokyo"]}, regions)
 
     def test_gitops_scope_and_three_private_destinations(self):
         for wrong in ("QuanTran2510/NT548-config-repo", "fixture/config"):
@@ -333,11 +349,19 @@ class IntegrationTests(unittest.TestCase):
                 path = "/api/v1/requests/regional-fixture"
                 bod = {"services": ["demo-work"], "solver": "ilp"}
                 headers = {"Authorization": "Bearer " + token}
+                page = client.get("/regional-portal")
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(b"Load approved services", page.data)
+                self.assertEqual(client.get("/api/v1/regional-services").status_code, 401)
+                catalog = client.get("/api/v1/regional-services", headers=headers)
+                self.assertEqual(catalog.json["snapshot_id"], snapshot.snapshot_id)
+                self.assertEqual(catalog.json["services"][0]["service_id"], "demo-work")
                 self.assertEqual(client.put(path, json=bod).status_code, 401)
                 self.assertEqual(client.put(path, json={**bod, "services": ["other"]}, headers=headers).status_code, 403)
                 result = client.put(path, json=bod, headers=headers)
                 self.assertEqual(result.status_code, 202)
                 self.assertEqual(result.json["status"], "INTENT_READY")
+                self.assertEqual(result.json["result"]["validator"], "VALIDATED")
                 self.assertEqual(client.put(path, json=bod, headers=headers).json["plan_id"], result.json["plan_id"])
                 self.assertEqual(client.put(path, json={**bod, "solver": "greedy"}, headers=headers).status_code, 409)
                 self.assertEqual(client.get(path, headers=headers).json["status"], "INTENT_READY")

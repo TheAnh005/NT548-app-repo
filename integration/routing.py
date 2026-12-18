@@ -80,6 +80,8 @@ def capacity_for_release(snapshot, intent, service, *, now):
 
 
 def desired_records(intent, service, config, attestations, *, key, now, capacity_verified=False):
+    if intent.plan.routes.get(service, "").startswith("regional-direct-"):
+        raise ValueError("regional-only evidence cannot publish weighted DNS")
     if now >= intent.valid_until and not capacity_verified:
         raise ValueError("routing intent expired")
     global_name = hostname(config["name"])

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NT548 Regional Requests</title>
+<style>
+  body { font: 1rem system-ui; max-width: 52rem; margin: 3rem auto; padding: 0 1rem; }
+  label { display: block; margin: 1rem 0; }
+  button, input, select { font: inherit; padding: .45rem; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f0f4f8; padding: 1rem; }
+</style>
+<h1>Regional deployment request</h1>
+<label>Access token <input id="token" type="password" autocomplete="off"></label>
+<button id="load" type="button">Load approved services</button>
+<form id="request">
+  <label>Request ID <input id="key" required pattern="[a-z0-9-]{8,64}"></label>
+  <label>Solver <select id="solver"><option value="ilp">ILP</option>
+    <option value="greedy">Greedy</option><option value="exhaustive">Exhaustive</option></select></label>
+  <button id="submit" disabled>Submit deployment request</button>
+</form>
+<h2>Approved services</h2>
+<pre id="services">Load your approved service specification and budget.</pre>
+<h2>Request result</h2>
+<pre id="result" role="status"></pre>
+<script>
+  const byId = id => document.getElementById(id);
+  let serviceIds = [];
+  const headers = () => ({Authorization: 'Bearer ' + byId('token').value, 'Content-Type': 'application/json'});
+  async function call(url, config) {
+    const response = await fetch(url, {headers: headers(), cache: 'no-store', ...config});
+    return [response.ok, await response.json()];
+  }
+  byId('load').onclick = async () => {
+    byId('submit').disabled = true;
+    try {
+      const [ok, body] = await call('/api/v1/regional-services');
+      byId('services').textContent = JSON.stringify(body, null, 2);
+      if (ok) {
+        serviceIds = body.services.map(service => service.service_id);
+        byId('submit').disabled = !serviceIds.length;
+      }
+    } catch {
+      byId('services').textContent = 'Could not retrieve the current deployment snapshot.';
+    }
+  };
+  byId('request').onsubmit = async event => {
+    event.preventDefault();
+    byId('submit').disabled = true;
+    try {
+      const [, result] = await call('/api/v1/requests/' + encodeURIComponent(byId('key').value), {
+        method: 'PUT', body: JSON.stringify({services: serviceIds, solver: byId('solver').value}),
+      });
+      byId('result').textContent = JSON.stringify(result, null, 2);
+    } catch {
+      byId('result').textContent = 'Request failed. Reuse the same request ID when retrying.';
+    } finally {
+      byId('submit').disabled = false;
+    }
+  };
+</script>
+</html>
