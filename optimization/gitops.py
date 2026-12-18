@@ -59,7 +59,9 @@ def revalidate_intent(original, fresh, intent, approved_revision, *, now):
     checked_intent(original, intent, intent.validation.checked_at)
     if (intent.validation.checked_at >= fresh.created_at or fresh.base_revision != approved_revision
             or fresh.snapshot_id == original.snapshot_id or original.horizon_seconds != fresh.horizon_seconds
-            or original.budget_microusd != fresh.budget_microusd or original.failed_clusters != fresh.failed_clusters):
+            or original.budget_microusd != fresh.budget_microusd or original.failed_clusters != fresh.failed_clusters
+            or original.planning_mode != fresh.planning_mode
+            or original.resource_policies != fresh.resource_policies):
         raise ValueError("promotion requires fresh data on the approved Git revision and unchanged policy")
     original_specs = {s.service_id: s.model_dump(exclude={"demand", "current_replicas"}) for s in original.services}
     fresh_specs = {s.service_id: s.model_dump(exclude={"demand", "current_replicas"}) for s in fresh.services}
@@ -67,8 +69,10 @@ def revalidate_intent(original, fresh, intent, approved_revision, *, now):
         raise ValueError("service policy changed; create a new intent")
     profiles = {(p.service_id, p.profile_id): p for p in fresh.routing_profiles}
     routes = {}
-    for service in fresh.services:
-        profile = profiles.get((service.service_id, intent.plan.routes[service.service_id]))
+    services = {service.service_id: service for service in fresh.services}
+    for service_id, route_id in intent.plan.routes.items():
+        service = services[service_id]
+        profile = profiles.get((service_id, route_id))
         option = route_option(fresh, service, profile) if profile else None
         if option is None:
             raise ValueError("approved route no longer satisfies demand or SLO")

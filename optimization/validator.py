@@ -24,8 +24,9 @@ def validate(snapshot: OptimizationInputSnapshot, plan: OptimizationPlan, *,
         issues.append("plan integrity, revision or timestamp mismatch")
     clusters = {cluster.cluster_id: cluster for cluster in snapshot.clusters}
     services = {service.service_id: service for service in snapshot.services}
+    expected_routes = set(services) if snapshot.planning_mode == "traffic" else set()
     if (set(plan.worker_counts) != set(clusters)
-            or set(plan.allocations) != set(services) or set(plan.routes) != set(services)):
+            or set(plan.allocations) != set(services) or set(plan.routes) != expected_routes):
         issues.append("plan keys differ from the snapshot")
         return result("CONSTRAINT_VIOLATION", issues)
 
@@ -43,21 +44,26 @@ def validate(snapshot: OptimizationInputSnapshot, plan: OptimizationPlan, *,
     profiles = {(route.service_id, route.profile_id): route for route in snapshot.routing_profiles}
     usage = {}
     for service_id, service in services.items():
-        profile = profiles.get((service_id, plan.routes[service_id]))
-        option = route_option(snapshot, service, profile) if profile else None
-        if option is None:
-            issues.append(f"{service_id}: incompatible routing or SLO evidence")
-        else:
-            routes[service_id] = option
-            for cluster_id, minimum in option.minimum_replicas.items():
-                if served[service_id].get(cluster_id, 0) < minimum:
-                    issues.append(f"{service_id}/{cluster_id}: insufficient sustainable capacity or standby replicas")
+        if service_id in expected_routes:
+            profile = profiles.get((service_id, plan.routes[service_id]))
+            option = route_option(snapshot, service, profile) if profile else None
+            if option is None:
+                issues.append(f"{service_id}: incompatible routing or SLO evidence")
+            else:
+                routes[service_id] = option
+                for cluster_id, minimum in option.minimum_replicas.items():
+                    if served[service_id].get(cluster_id, 0) < minimum:
+                        issues.append(f"{service_id}/{cluster_id}: insufficient sustainable capacity or standby replicas")
 
         count = sum(served[service_id].values())
         if not service.replica_floor <= count <= service.replica_ceiling:
             issues.append(f"{service_id}: replica floor or ceiling violated")
         if sum(value > 0 for value in served[service_id].values()) < service.min_regions:
             issues.append(f"{service_id}: regional replica floor violated")
+        if snapshot.planning_mode == "resources" and any(
+            count and not served[service_id].get(cluster_id) for cluster_id, count in service.current_replicas.items()
+        ):
+            issues.append(f"{service_id}: removing an active regional deployment requires reviewed GitOps removal")
 
         for cluster_id, nodes in plan.allocations[service_id].items():
             if not nodes or cluster_id not in clusters:
@@ -78,7 +84,7 @@ def validate(snapshot: OptimizationInputSnapshot, plan: OptimizationPlan, *,
         if any(actual > limit for actual, limit in zip(used, inventory[cluster_id][node_id][1])):
             issues.append(f"{cluster_id}/{node_id}: per-node CPU, RAM or Pod slots exceeded")
 
-    if len(routes) == len(services):
+    if len(routes) == len(expected_routes):
         ledger, objective = evaluate(snapshot, plan.worker_counts, routes, served)
         if ledger != plan.cost or objective != plan.objective:
             issues.append("cost ledger or objective does not match the plan")

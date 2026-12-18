@@ -21,6 +21,7 @@ from .collectors import ec2_quota, incurred_cost, kube_capacity
 from .control import advance, apply_bootstrap, apply_saved, region_lock, release_reconciled, run_tool
 from .evidence import digest, sign, verify
 from .github import PullRequests
+from .pilot_window import verified_window
 from .routing import capacity_for_release, current_records, desired_records, hostname, kubernetes_health, publish, verify_distribution
 from .snapshot import build
 from .telemetry import http_samples
@@ -96,6 +97,17 @@ def probe_ip(ipv4, domain, expected_region, ca_file=None):
 
 def command(name, config, data):
     now = datetime.now(timezone.utc)
+    stage = {"snapshot": "snapshot", "sample": "observation", "calibration": "calibration",
+             "seal-measurement": "calibration", "apply-bootstrap": "provisioning",
+             "regional-request": "provisioning", "plan-regional": "provisioning", "apply-saved": "provisioning",
+             "ready": "observation", "promotion": "observation", "argo-sync": "observation",
+             "health": "observation", "regional-health": "observation"}.get(name)
+    window = None
+    envelope = None
+    if stage and config.get("pilot_identity"):
+        envelope = read(data["pilot_window"])
+        window = verified_window(envelope, key=key("approver"), now=now, stage=stage,
+                                 identity=config["pilot_identity"])
     if name == "snapshot":
         inputs = read(data["inputs"])
         policy = read(data["policy"])
@@ -104,10 +116,15 @@ def command(name, config, data):
         revision = run_tool(Path(config["config_checkout"]), ["git", "rev-parse", "HEAD"]).decode().strip()
         if approved != {"base_revision": revision, "policy_hash": digest(policy)} or policy["base_revision"] != revision:
             raise ValueError("collector policy differs from the exact approved Git revision")
+        if window and (policy["budget_microusd"] > window.budget_microusd or any(
+                cfg["max_add"] > (window.max_additional_workers if region == window.expansion_region else 0)
+                for region, cfg in policy["regions"].items())):
+            raise ValueError("collector capacity or budget exceeds the signed pilot window")
         value = build(policy, inputs, aws=session(config),
                       kube={k: api(v, kube=True) for k, v in config["kubernetes"].items()},
                       prom={k: api(v) for k, v in config["prometheus"].items()},
-                      keys={"profiler": key("profiler"), "prober": key("prober")}, root=Path(data["artifacts"]))
+                      keys={"profiler": key("profiler"), "prober": key("prober")}, root=Path(data["artifacts"]),
+                      deadline=window.snapshot_until if window else None)
         return value.model_dump(mode="json")
     if name == "sample":
         endpoint = config["probes"][data["target"]]
@@ -122,7 +139,8 @@ def command(name, config, data):
                  "worker-slot": ("profiler", timedelta(hours=24))}
         role, ttl = kinds[data["kind"]]
         # Only the trusted measurement runner may sign raw k6/probe artifacts from an approved collection window.
-        return sign(read(data["artifact"]), kind=data["kind"], key=key(role), now=now, expires=now + ttl)
+        expires = min(now + ttl, window.observation_until) if window else now + ttl
+        return sign(read(data["artifact"]), kind=data["kind"], key=key(role), now=now, expires=expires)
     if name == "billing":
         aws = session(config)
         return incurred_cost(aws.client("ce", region_name="us-east-1"), **data)
@@ -216,19 +234,25 @@ def command(name, config, data):
                                request=request, envelope=read(data["approval"]), key=key("approver"),
                                database=config["journal"], gate=config_gate(base), quota=quota)
     intent = DeploymentIntent.model_validate(read(data["intent"]))
-    fresh_promotion = name in {"ready", "promotion"} and bool(data.get("fresh_snapshot"))
-    if (now >= intent.valid_until and not fresh_promotion
+    fresh_required = name in {"ready", "promotion", "regional-request", "plan-regional", "apply-saved"} and bool(data.get("fresh_snapshot"))
+    if (now >= intent.valid_until and not fresh_required
             and name not in {"argo-sync", "health", "regional-health", "route-binding", "route"}):
         raise ValueError("intent expired")
     renewed = None
     fresh = None
-    if fresh_promotion:
+    if fresh_required:
         from optimization.gitops import revalidate_intent
 
         binding(intent)
         original = OptimizationInputSnapshot.model_validate(read(data["snapshot"]))
         fresh = OptimizationInputSnapshot.model_validate(read(data["fresh_snapshot"]))
         renewed = revalidate_intent(original, fresh, intent, data["approved_revision"], now=now)
+        if name in {"regional-request", "plan-regional", "apply-saved"}:
+            base = Path(config["config_checkout"])
+            revision = run_tool(base, ["git", "rev-parse", "HEAD"]).decode().strip()
+            merged = run_tool(base, ["git", "show", f"HEAD:intents/{intent.plan_id}.json"])
+            if revision != data["approved_revision"] or DeploymentIntent.model_validate_json(merged) != intent:
+                raise ValueError("infrastructure requires the exact merged Intent at the revalidated Git revision")
     if name == "regional-request":
         approved = ScaleApproval.model_validate(read(data["scale_approval"]))
         if approved.drain:
@@ -237,24 +261,63 @@ def command(name, config, data):
             if DrainReceipt.model_validate(actual) != approved.drain:
                 raise ValueError("drain evidence differs from the reviewed worker")
         snapshot = OptimizationInputSnapshot.model_validate(read(data["snapshot"]))
-        return regional_request(snapshot, intent, approved, now=now)
-    if name == "apply-saved":
+        result = regional_request(snapshot, intent, approved, now=now, fresh=fresh,
+                                  approved_revision=data.get("approved_revision"))
+        if result["tfvars"]["approval"]["add"]:
+            if (not window or not renewed or result["aws_region"] != window.expansion_region
+                    or result["tfvars"]["approval"]["total_microusd"] > window.budget_microusd
+                    or len(result["tfvars"]["extra_workers"]) > window.max_additional_workers
+                    or approved.valid_until > window.provisioning_until):
+                raise ValueError("scale-out needs a signed pilot window, fresh evidence and approved scope")
+        if window:
+            result["pilot_window_sha256"] = digest(envelope)
+        return result
+    if name in {"plan-regional", "apply-saved"}:
         binding(intent)
         request = read(data["request"])
         root = Path(data["root"])
         region = request["aws_region"]
+        workers = request["tfvars"]["approval"]
+        if request.get("pilot_window_sha256") and (not window or request["pilot_window_sha256"] != digest(envelope)):
+            raise ValueError("saved plan is not bound to the active pilot window")
+        if workers["add"] and (not window or not renewed or request.get("pilot_window_sha256") != digest(envelope)
+                               or region != window.expansion_region or workers["total_microusd"] > window.budget_microusd
+                               or len(request["tfvars"]["extra_workers"]) > window.max_additional_workers):
+            raise ValueError("scale-out is outside the signed pilot window")
+        base = Path(config["config_checkout"]).resolve()
+        approved_root = base / "infra" / "multi-region" / "roots" / config["clusters"][region]
+        if root.resolve() != approved_root:
+            raise ValueError("regional Terraform root is outside the reviewed checkout")
+        if name == "plan-regional":
+            if not workers["add"] and not workers["remove"]:
+                return {"apply_required": False, "reason": "the existing worker pool is sufficient"}
+            if run_tool(base, ["git", "status", "--porcelain", "--untracked-files=all"]).strip():
+                raise ValueError("regional planning requires a clean Config checkout")
+            target = Path(data["plan_directory"]).resolve()
+            if target.is_relative_to(base):
+                raise ValueError("saved plan artifacts must be outside the Config checkout")
+            target.mkdir(mode=0o700)
+            variables, binary = target / "request.tfvars.json", target / "regional.tfplan"
+            put(variables, request["tfvars"])
+            run_tool(root, ["terraform", "plan", "-input=false", "-lock-timeout=30s", f"-var-file={variables}", f"-out={binary}"])
+            reviewed = json.loads(run_tool(root, ["terraform", "show", "-json", str(binary)]))
+            config_gate(base)(reviewed, request, now=datetime.now(timezone.utc))
+            return {"apply_required": True, "request": data["request"], "binary_plan": str(binary)}
         aws = session(config)
         def quota():
+            if window:
+                window.require_open("provisioning", datetime.now(timezone.utc))
+                if aws.client("sts", region_name=region).get_caller_identity()["Account"] != window.aws_account_id:
+                    raise ValueError("AWS account differs from the signed pilot")
             tf = json.loads(run_tool(root, ["terraform", "output", "-json", "regional_inventory"]))
             worker_ids = {n: row["instance_id"] for n, row in tf["nodes"].items() if row["role"] == "worker"}
             if worker_ids != request["current_workers"]:
                 raise ValueError("Terraform inventory changed since regional approval")
             return ec2_quota(aws.client("ec2", region_name=region), aws.client("service-quotas", region_name=region),
                              tf, reserved_vcpu=config["reserved_vcpu"][region])
-        base = Path(config["config_checkout"])
         return apply_saved(config=base, root=root, plan_path=Path(data["binary_plan"]), request=request, intent=intent,
                            envelope=read(data["approval"]), key=key("approver"), database=config["journal"],
-                           gate=config_gate(base), quota=quota)
+                           gate=config_gate(base), quota=quota, renewal=renewed)
     if name == "ready":
         region = data["region"]
         tf = read(data["inventory"])
@@ -362,6 +425,8 @@ def command(name, config, data):
                       tls_verified=True, revision=data["revision"])
         return sign(health, kind="workload-health", key=key("readiness"), now=now, expires=now + timedelta(minutes=3))
     if name in {"route-binding", "route"}:
+        if data["service"] not in intent.routing:
+            raise ValueError("the approved intent does not authorize traffic routing")
         routing = {**config["routing"][data["service"]], "revision": data["revision"]}
         capacity = OptimizationInputSnapshot.model_validate(read(data["capacity_snapshot"]))
         attestations = {cluster: read(path) for cluster, path in data["attestations"].items()}
@@ -387,7 +452,7 @@ def main():
     parser.add_argument("command", choices=("snapshot", "sample", "seal-measurement", "billing",
                         "observe-distribution", "argo-project", "argo-cluster", "argo-rbac", "calibration",
                         "record", "resolve-lock", "metrics", "ingress", "approval-binding",
-                        "regional-request", "apply-bootstrap", "apply-saved", "ready", "promotion",
+                        "regional-request", "plan-regional", "apply-bootstrap", "apply-saved", "ready", "promotion",
                         "argo-sync", "health", "regional-health", "route-binding", "route"))
     parser.add_argument("config")
     parser.add_argument("input")

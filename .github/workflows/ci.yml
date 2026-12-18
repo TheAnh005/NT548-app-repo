@@ -49,12 +49,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: TheAnh005/NT548-config-repo
-          ref: b2658e139414f3af9299e24183fb9ebf6dccb654
+          ref: 8b731007396c96f49e259547e516a7889591e4ae
           path: config-contract
           persist-credentials: false
-      - run: python -m unittest discover -s tests -p test_live_integration.py
+      - run: |
+          python -m unittest discover -s tests -p test_live_integration.py
+          python -m unittest discover -s tests -p test_regional_infrastructure.py
         env:
           NT548_TEST_CONFIG_ROOT: ${{ github.workspace }}/config-contract
+      - run: python -m unittest discover -s tests -p test_self_service.py
 
   build:
     needs: test

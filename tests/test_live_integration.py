@@ -17,7 +17,7 @@ from optimization.solvers import solve
 from integration.argo import project
 from integration.benchmark import compare
 from integration.collectors import ec2_quota, kube_capacity, pod_request, prices, prometheus
-from integration.control import advance, apply_saved, approval, region_lock, status
+from integration.control import advance, apply_saved, approval, region_lock, release_reconciled, status
 from integration.evidence import digest, sign, verify
 from integration.github import FORK_CONFIG_REPOSITORY, FORK_CONFIG_URL, PullRequests
 from integration.routing import capacity_for_release, changes, desired_records, verify_distribution
@@ -244,6 +244,31 @@ class IntegrationTests(unittest.TestCase):
                                  runner=local, quota=lambda: {"quota_vcpu": 16, "other_vcpu": 2, "reserved_vcpu": 0})
             self.assertTrue(result["apply_required"])
             self.assertEqual(sum(call[1] == "apply" for call in calls), 1)
+
+            def interrupted(root, args, **options):
+                if args[:2] == ["terraform", "apply"]:
+                    raise RuntimeError("fixture: partial provisioning failure")
+                return local(root, args, **options)
+
+            journal = config / "failed-journal"
+            with self.assertRaisesRegex(RuntimeError, "partial provisioning failure"):
+                apply_saved(config=config, root=root, plan_path=binary_path, request=request, intent=intent,
+                            envelope=receipt, key=KEY, database=journal, gate=regional.GATE.gate, now=NOW,
+                            runner=interrupted, quota=lambda: {"quota_vcpu": 16, "other_vcpu": 2, "reserved_vcpu": 0})
+            region = REGIONS["singapore"]
+            with self.assertRaisesRegex(ValueError, "holds a lock"):
+                with region_lock(journal, region, intent.plan_id):
+                    self.fail("a partial apply must keep the regional lock")
+            observed = {"serial": 4, "lineage": "offline"}
+            reconciliation = signed({"region": region, "ticket": intent.plan_id,
+                                     "observed_state_sha256": digest(observed)}, "regional-reconciliation")
+            with self.assertRaisesRegex(ValueError, "current state"):
+                release_reconciled(journal, region=region, ticket=intent.plan_id, observed={"serial": 5},
+                                   receipt=reconciliation, key=KEY, now=NOW)
+            release_reconciled(journal, region=region, ticket=intent.plan_id, observed=observed,
+                               receipt=reconciliation, key=KEY, now=NOW)
+            with region_lock(journal, region, intent.plan_id):
+                pass
 
     def test_protected_journal_rejects_skipped_stages_and_double_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

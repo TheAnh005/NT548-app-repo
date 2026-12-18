@@ -39,7 +39,8 @@ class SearchBudget:
 
 
 def solve(snapshot: OptimizationInputSnapshot, solver: SolverName, *, now: datetime | None = None,
-          timeout_seconds: float = 10.0, max_candidates: int = 50_000) -> SolveResult:
+          timeout_seconds: float = 10.0, max_candidates: int = 50_000,
+          additional_limit: int | None = None) -> SolveResult:
     now = now or datetime.now(timezone.utc)
     if solver not in ("ilp", "greedy", "exhaustive"):
         raise ValueError("unknown solver")
@@ -51,25 +52,83 @@ def solve(snapshot: OptimizationInputSnapshot, solver: SolverName, *, now: datet
 
     budget = SearchBudget(timeout_seconds, max_candidates)
     domains = route_domains(snapshot)
-    if any(not choices for choices in domains.values()) or any(
-        not cluster.allowed_counts() for cluster in snapshot.clusters
-    ):
+    counts = {cluster.cluster_id: tuple(count for count in cluster.allowed_counts()
+              if additional_limit is None or cluster.current_count <= count <= cluster.current_count + additional_limit)
+              for cluster in snapshot.clusters}
+    if any(not choices for choices in domains.values()) or any(not choices for choices in counts.values()):
         status = "NO_FEASIBLE_FOUND" if solver == "greedy" else "INFEASIBLE_PROVEN"
         return SolveResult(status, reasons=("no compatible route or approved worker count",))
 
     if solver == "ilp":
         from .milp import solve_ilp
         try:
-            result = solve_ilp(snapshot, domains, budget.remaining(), now)
+            result = solve_ilp(snapshot, domains, budget.remaining(), now, counts, additional_limit)
         except (ValueError, StopIteration):
             return SolveResult("SOLVER_ERROR", reasons=("CBC returned an invalid incumbent",))
     else:
-        result = _search(snapshot, domains, budget, now, exact=solver == "exhaustive")
+        result = _search(snapshot, domains, budget, now, counts, additional_limit, exact=solver == "exhaustive")
     if result.plan:
         checked = validate(snapshot, result.plan, now=now, deployment=False)
         if checked.status != "VALIDATED":
             return SolveResult("SOLVER_ERROR", reasons=checked.errors, searched=result.searched)
     return result
+
+
+def solve_for_deployment(snapshot, solver, *, now=None, timeout_seconds=10.0, max_candidates=50_000):
+    """Find the first feasible worker budget without treating a heuristic miss as proof."""
+    deadline = time.monotonic() + timeout_seconds
+    max_add = sum(cluster.max_add for cluster in snapshot.clusters)
+    for limit in range(max_add + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        result = solve(snapshot, solver, now=now, timeout_seconds=remaining, additional_limit=limit,
+                       max_candidates=max_candidates)
+        if result.status == "DATA_BLOCKED" or result.plan:
+            return result
+        if result.status != "INFEASIBLE_PROVEN" and solver != "ilp":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            proof = solve(snapshot, "ilp", now=now, timeout_seconds=remaining, additional_limit=limit)
+            if proof.plan:
+                return SolveResult(proof.status, proof.plan,
+                                   (f"{solver} did not find a placement; ILP supplied the validated witness",),
+                                   proof.searched, proof.lower_bound_microusd)
+            result = proof
+        if result.status != "INFEASIBLE_PROVEN":
+            return SolveResult("UNDETERMINED", reasons=result.reasons or (
+                f"feasibility with at most {limit} additional workers was not proven",))
+    else:
+        return SolveResult("INFEASIBLE_PROVEN", reasons=infeasibility_reasons(snapshot))
+    return SolveResult("UNDETERMINED", reasons=("worker feasibility search timed out",))
+
+
+def infeasibility_reasons(snapshot):
+    domains = route_domains(snapshot)
+    reasons = [f"{service}: no measured route meets demand, SLO and replica ceiling"
+               for service, choices in domains.items() if not choices]
+    clusters = {cluster.cluster_id: cluster for cluster in snapshot.clusters}
+    counts = {key: tuple(c for c in cluster.allowed_counts() if c >= cluster.current_count)
+              for key, cluster in clusters.items()}
+    reasons.extend(f"{key}: quota does not allow the current worker floor" for key, choices in counts.items() if not choices)
+    if not reasons:
+        # This is a lower bound, so it only attributes failure to budget when proven.
+        floor = snapshot.fixed_cost_microusd + sum(c.current_count * c.worker_cost_microusd for c in clusters.values())
+        floor += sum(min(option.profile.usage_cost_microusd if option.profile else 0 for option in choices)
+                     for choices in domains.values())
+        if floor > snapshot.budget_microusd:
+            reasons.append("budget is below the cost floor for existing workers and the least expensive measured routes")
+        for service in snapshot.services:
+            fit = {key: sum(min(cpu // service.cpu_mcpu, ram // service.memory_mib, slots)
+                           for idx, node in enumerate(cluster.nodes[:max(counts[key])])
+                           if eligible_node(cluster, service, idx) for cpu, ram, slots in (node.free,))
+                   for key, cluster in clusters.items()}
+            if (sum(fit.values()) < service.replica_floor or sum(x > 0 for x in fit.values()) < service.min_regions
+                    or not any(all(fit[key] >= need for key, need in option.minimum_replicas.items())
+                               for option in domains[service.service_id])):
+                reasons.append(f"{service.service_id}: available CPU, RAM or Pod slots cannot fit the required replicas")
+    return tuple(reasons) or ("no placement meets the combined capacity, allocation and budget constraints within the approved worker limit",)
 
 
 def _regional_choices(service, clusters, workers, option, budget):
@@ -168,7 +227,7 @@ def _pack(services, clusters, workers, replicas, budget, exact):
     return allocation
 
 
-def _search(snapshot, domains, budget, now, *, exact):
+def _search(snapshot, domains, budget, now, allowed_counts, additional_limit, *, exact):
     name = "exhaustive" if exact else "greedy"
     clusters = sorted(snapshot.clusters, key=lambda item: item.cluster_id)
     services = sorted(snapshot.services, key=lambda item: item.service_id)
@@ -178,14 +237,17 @@ def _search(snapshot, domains, budget, now, *, exact):
         choices = [domains[service.service_id] for service in services]
         if not exact:
             choices = [
-                sorted(options, key=lambda route: (route.profile.usage_cost_microusd, route.latency_score,
-                                                    route.profile.profile_id))
+                sorted(options, key=lambda route: (route.profile.usage_cost_microusd if route.profile else 0,
+                                                   route.latency_score, route.route_id or ""))
                 for options in choices
             ]
         for options in itertools.product(*choices):
             routes = {service.service_id: route for service, route in zip(services, options)}
-            for counts in itertools.product(*(cluster.allowed_counts() for cluster in clusters)):
+            for counts in itertools.product(*(allowed_counts[cluster.cluster_id] for cluster in clusters)):
                 budget.tick()
+                if additional_limit is not None and sum(count - cluster.current_count for cluster, count in
+                                                        zip(clusters, counts)) > additional_limit:
+                    continue
                 workers = {cluster.cluster_id: count for cluster, count in zip(clusters, counts)}
                 for replicas in _replica_choices(services, clusters, workers, routes, budget, exact):
                     ledger, objective = evaluate(snapshot, workers, routes, replicas)

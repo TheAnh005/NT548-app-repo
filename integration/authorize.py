@@ -5,6 +5,7 @@ import os
 
 from .evidence import sign
 from .operations import key, put, read
+from .pilot_window import PilotWindow
 
 SCOPES = {
     "bootstrap-approval": ("approver", 15), "terraform-approval": ("approver", 15),
@@ -12,6 +13,7 @@ SCOPES = {
     "routing-approval": ("approver", 5), "calibration": ("approver", 120),
     "regional-reconciliation": ("approver", 5), "drain": ("readiness", 5), "stage": ("stage", 20),
     "policy-approval": ("approver", 1440),
+    "pilot-window": ("approver", 1440),
 }
 
 
@@ -28,7 +30,13 @@ def main():
     now = datetime.now(timezone.utc)
     try:
         payload = read(args.reviewed_payload)
-        put(args.output, sign(payload, kind=args.kind, key=key(role), now=now, expires=now + timedelta(minutes=args.minutes)))
+        expires = now + timedelta(minutes=args.minutes)
+        if args.kind == "pilot-window":
+            window = PilotWindow.model_validate(payload)
+            if not now < window.expires_utc <= expires:
+                raise ValueError("signature must cover the approved pilot through cleanup")
+            expires = window.expires_utc
+        put(args.output, sign(payload, kind=args.kind, key=key(role), now=now, expires=expires))
     except (ValueError, KeyError, OSError, TypeError):
         parser.exit(2, "Attestation rejected\n")
 

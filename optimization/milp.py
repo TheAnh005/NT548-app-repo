@@ -5,7 +5,7 @@ from .domain import build_plan, eligible_node
 from .solvers import SolveResult
 
 
-def solve_ilp(snapshot, domains, timeout_seconds, now):
+def solve_ilp(snapshot, domains, timeout_seconds, now, allowed_counts, additional_limit):
     import pulp
 
     if timeout_seconds <= 0:
@@ -21,11 +21,12 @@ def solve_ilp(snapshot, domains, timeout_seconds, now):
     cost_terms = [snapshot.fixed_cost_microusd]
     latency_terms = []
     mutation_terms = []
+    additions = []
 
     for cluster in clusters:
         cluster_id = cluster.cluster_id
         current = cluster.current_count
-        counts = cluster.allowed_counts()
+        counts = allowed_counts[cluster_id]
         low, high = counts[0], counts[-1]
         slots = []
         for index, node in enumerate(cluster.nodes[:high]):
@@ -39,19 +40,24 @@ def solve_ilp(snapshot, domains, timeout_seconds, now):
                 cost_terms.append(cluster.worker_cost_microusd * enabled)
                 mutation_terms.append(1 - enabled)
             else:
+                additions.append(enabled)
                 cost_terms.append((cluster.worker_cost_microusd + cluster.add_cost_microusd) * enabled)
                 mutation_terms.append(enabled)
         problem += pulp.lpSum(slots) >= low
+
+    if additional_limit is not None:
+        problem += pulp.lpSum(additions) <= additional_limit
 
     for si, service in enumerate(services):
         service_id = service.service_id
         options = []
         for option in domains[service_id]:
-            route_id = option.profile.profile_id
+            route_id = option.route_id
             selected = pulp.LpVariable(f"route_{si}_{len(options)}", cat="Binary")
             options.append((option, selected))
             route_vars[service_id, route_id] = selected
-            cost_terms.append(option.profile.usage_cost_microusd * selected)
+            if option.profile:
+                cost_terms.append(option.profile.usage_cost_microusd * selected)
             latency_terms.append(option.latency_score * selected)
         problem += pulp.lpSum(selected for _, selected in options) == 1
         placed = []
@@ -131,7 +137,7 @@ def solve_ilp(snapshot, domains, timeout_seconds, now):
         }
         routes = {
             service.service_id: next(option for option in domains[service.service_id]
-                                     if _integer(route_vars[service.service_id, option.profile.profile_id]) == 1)
+                                     if _integer(route_vars[service.service_id, option.route_id]) == 1)
             for service in services
         }
         placement = {service.service_id: {} for service in services}
